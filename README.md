@@ -1,0 +1,40 @@
+# Navigation benchmark
+
+A configurable offline planner and browser viewer for single-robot navigation and multi-robot crossings. Compare feasible trajectories by distance or arrival time and minimum clearance.
+
+## Run a synthetic example
+
+~~~bash
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m navbench examples/synthetic-crossing.json --output runs/crossing
+open runs/crossing/report.html
+~~~
+
+Open the report directly in a browser. Select a trajectory and scrub or play it to see footprint positions, speed profiles and local speed limits. The output directory also contains result.json for analysis.
+
+The example files contain invented dimensions and parameters. [Synthetic crossing](examples/synthetic-crossing.json) uses an explicit waypoint graph. [Synthetic occupancy](examples/synthetic-occupancy.json) builds a graph from an occupancy grid. Both can be used as templates.
+
+## Configuration
+
+| Field | Meaning |
+| --- | --- |
+| map.bounds_m | Rectangular world extent as [min_x, min_y, max_x, max_y]. |
+| map.occupancy | Optional occupancy file. Set path, resolution_m and origin_m separately from the world bounds. Accepts a Moving AI .map file or a JSON matrix with 0 for free and 1 for occupied. Rows start at the lower y edge by default. Set first_row_is_north to true to flip them. |
+| map.obstacles_m · map.speed_zones | Optional rectangular obstacles and zones. Give each zone bounds_m and max_velocity_mps. Overlapping zones use the lowest speed limit. |
+| map.waypoints_m · map.edges | Optional explicit bidirectional graph. Include every robot start and goal as waypoints when supplying edges. Omit edges to generate connections from the search grid. |
+| search.grid_step_m · search.connection_radius_m | Position sampling and edge connection distance for automatic graphs. Independent of occupancy resolution. |
+| robots[].shape | ellipse takes the full length_m and width_m. polygon takes vertices_m around the robot reference point and must be convex. The supplied outline should contain the physical robot. |
+| robots[] | Set id, start_m, goal_m, yaw_deg, max_velocity_mps, max_acceleration_mps2 and max_deceleration_mps2 per robot. |
+| search | Set tick_s, horizon_s and a list of positive clearance_targets_m. The objective is length for combined distance or time for the last arrival. Optional verification_step_s controls the maximum interval used in collision checks. |
+| moving_obstacles | Optional circular obstacles with radius_m and samples [seconds, x, y] or a CSV with a header. The planner linearly interpolates positions. Supply samples covering the planning horizon. |
+
+Coordinates and quantities use SI units. The grid resolution controls how occupancy cells are interpreted. The world extent clips valid travel, and the search grid controls where the planner can place waypoints. Robot dimensions determine the footprint swept along each candidate edge.
+
+For project-specific values, put configurations and map inputs under local/ and keep generated reports under runs/. Both directories are ignored by Git. Paths to occupancy files and track CSVs are relative to the configuration file.
+
+## Motion model
+
+The planner uses fixed-yaw holonomic motion, with a stop at each waypoint. It applies separate acceleration and braking limits and slows down before any part of the footprint enters a reduced-speed zone. It checks clearance during actions using a conservative bound between sampled times. Reported solutions are based on the chosen graph, time grid and clearance targets.
+
+Run the tests with `.venv/bin/python -m pytest -q`.

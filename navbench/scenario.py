@@ -1,0 +1,193 @@
+"""JSON scenario files and their geometry."""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+import numpy as np
+import shapely as sh
+
+EPS = 1e-9
+
+
+def positive(value, name):
+    result = float(value)
+    if not np.isfinite(result) or result <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return result
+
+
+def point(value, name):
+    result = np.asarray(value, dtype=float)
+    if result.shape != (2,) or not np.isfinite(result).all():
+        raise ValueError(f"{name} must have two finite coordinates")
+    return tuple(result)
+
+
+def rectangle(value, name):
+    if len(value) != 4:
+        raise ValueError(f"{name} must be [min_x, min_y, max_x, max_y]")
+    lower = point(value[:2], name)
+    upper = point(value[2:], name)
+    if any(a >= b for a, b in zip(lower, upper, strict=True)):
+        raise ValueError(f"{name} has nonpositive width or height")
+    return (*lower, *upper)
+
+
+@dataclass(frozen=True)
+class Robot:
+    name: str
+    vertices: np.ndarray
+    yaw: float
+    start: tuple
+    goal: tuple
+    speed: float
+    acceleration: float
+    deceleration: float
+
+    @property
+    def polygon(self):
+        return sh.Polygon(self.vertices)
+
+
+@dataclass(frozen=True)
+class Track:
+    name: str
+    radius: float
+    samples: np.ndarray
+
+    def at(self, times):
+        return np.column_stack([np.interp(times, self.samples[:, 0], self.samples[:, axis])
+                                for axis in (1, 2)])
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    bounds: tuple
+    obstacles: tuple
+    zones: tuple
+    robots: tuple
+    tracks: tuple
+    waypoints: np.ndarray
+    edges: np.ndarray | None
+    grid_step: float | None
+    connection_radius: float | None
+    tick: float
+    verification_step: float
+    max_ticks: int
+    clearances: tuple
+    objective: str
+
+
+def robot_from_json(spec):
+    shape = spec["shape"]
+    if shape["type"] == "ellipse":
+        axes = np.array([positive(shape["length_m"], "ellipse length"),
+                         positive(shape["width_m"], "ellipse width")]) / 2
+        sides = 72
+        theta = np.arange(sides) * 2 * np.pi / sides
+        vertices = np.column_stack((np.cos(theta), np.sin(theta))) * axes / np.cos(np.pi / sides)
+    elif shape["type"] == "polygon":
+        vertices = np.array([point(p, "shape vertex") for p in shape["vertices_m"]])
+    else:
+        raise ValueError("shape.type must be ellipse or polygon")
+    polygon = sh.Polygon(vertices)
+    if polygon.is_empty or not polygon.is_valid or polygon.area <= EPS or not polygon.equals(polygon.convex_hull):
+        raise ValueError("The footprint must be a valid convex polygon with positive area")
+    if not polygon.covers(sh.Point(0, 0)):
+        raise ValueError("The robot reference point (0, 0) must be inside the footprint")
+    yaw = np.deg2rad(float(spec.get("yaw_deg", 0)))
+    if not np.isfinite(yaw):
+        raise ValueError("yaw_deg must be finite")
+    c, s = np.cos(yaw), np.sin(yaw)
+    return Robot(str(spec["id"]), vertices @ np.array([[c, s], [-s, c]]), float(yaw),
+                 point(spec["start_m"], "start_m"), point(spec["goal_m"], "goal_m"),
+                 positive(spec["max_velocity_mps"], "max_velocity_mps"),
+                 positive(spec["max_acceleration_mps2"], "max_acceleration_mps2"),
+                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"))
+
+
+def cell_boxes(mask, scale, offset):
+    """Merge identical horizontal runs on adjacent rows without changing occupancy."""
+    active, rectangles = {}, []
+    for row, occupied in enumerate(np.vstack((mask, np.zeros(mask.shape[1], bool)))):
+        edges = np.flatnonzero(np.diff(np.r_[False, occupied, False]))
+        runs = set(zip(edges[::2], edges[1::2], strict=True))
+        for x1, x2 in sorted(active.keys() - runs):
+            rectangles.append((x1, active.pop((x1, x2)), x2, row))
+        for run in runs:
+            active.setdefault(run, row)
+    return np.asarray(rectangles).reshape(-1, 4) * scale + np.tile(offset, 2)
+
+
+def occupancy_obstacles(spec, root):
+    source = root / spec["path"]
+    scale = positive(spec["resolution_m"], "occupancy resolution")
+    origin = np.array(point(spec.get("origin_m", [0, 0]), "occupancy origin"))
+    if source.suffix.lower() == ".map":
+        rows = source.read_text().splitlines()
+        if len(rows) < 5 or rows[3].strip().lower() != "map":
+            raise ValueError("Invalid Moving AI .map header")
+        mask = np.array([list(row) for row in rows[4:]]) != "."
+    else:
+        rows = json.loads(source.read_text())
+        mask = np.asarray(rows)
+        if mask.ndim != 2 or not np.all(np.isin(mask, [0, 1])):
+            raise ValueError("Occupancy JSON must be a rectangular matrix of 0 and 1")
+        mask = mask.astype(bool)
+    if spec.get("first_row_is_north", False):
+        mask = mask[::-1]
+    return [tuple(box) for box in cell_boxes(mask, scale, origin)]
+
+
+def load(path):
+    path = Path(path)
+    doc = json.loads(path.read_text())
+    layout = doc["map"]
+    bounds = rectangle(layout["bounds_m"], "map bounds")
+    obstacles = [rectangle(box, "obstacle") for box in layout.get("obstacles_m", [])]
+    if "occupancy" in layout:
+        obstacles += occupancy_obstacles(layout["occupancy"], path.parent)
+    zones = tuple((rectangle(zone["bounds_m"], "speed zone"),
+                   positive(zone["max_velocity_mps"], "zone max speed"))
+                  for zone in layout.get("speed_zones", []))
+    robots = tuple(robot_from_json(entry) for entry in doc["robots"])
+    if not robots or len({r.name for r in robots}) != len(robots):
+        raise ValueError("Specify one or more robots with unique ids")
+    options = doc["search"]
+    automatic = "edges" not in layout
+    step = positive(options["grid_step_m"], "grid step") if automatic else None
+    radius = positive(options["connection_radius_m"], "connection radius") if automatic else None
+    tick = positive(options["tick_s"], "tick")
+    verification_step = positive(options.get("verification_step_s", tick / 10), "verification step")
+    horizon = positive(options["horizon_s"], "horizon")
+    max_ticks = int(np.floor(horizon / tick + EPS))
+    if max_ticks < 1:
+        raise ValueError("Planning horizon is shorter than one tick")
+    objective = options.get("objective", "length")
+    if objective not in ("length", "time"):
+        raise ValueError("objective must be length or time")
+    clearances = tuple(sorted({positive(value, "clearance") for value in options["clearance_targets_m"]}))
+    if not clearances:
+        raise ValueError("Specify at least one positive clearance target")
+    tracks = []
+    for track in doc.get("moving_obstacles", []):
+        if "csv" in track:
+            samples = np.loadtxt(path.parent / track["csv"], delimiter=",", skiprows=1, ndmin=2)
+        else:
+            samples = np.array(track["samples"], dtype=float)
+        if (samples.ndim != 2 or samples.shape[1] != 3 or len(samples) < 2 or not np.isfinite(samples).all()
+                or np.any(np.diff(samples[:, 0]) <= 0) or samples[0, 0] > 0
+                or samples[-1, 0] < max_ticks * tick - EPS):
+            raise ValueError("Moving obstacle samples [seconds, x, y] must cover the horizon in time order")
+        tracks.append(Track(str(track["id"]), positive(track["radius_m"], "track radius"), samples))
+    waypoints = np.array([point(p, "waypoint") for p in layout.get("waypoints_m", [])]).reshape(-1, 2)
+    edges = None
+    if "edges" in layout:
+        edges = np.array(layout["edges"])
+        if (edges.ndim != 2 or edges.shape[1] != 2 or not np.issubdtype(edges.dtype, np.integer)
+                or np.any(edges < 0) or np.any(edges >= len(waypoints)) or np.any(edges[:, 0] == edges[:, 1])):
+            raise ValueError("edges must contain pairs of distinct waypoint indices")
+    return Scenario(str(doc.get("name", path.stem)), bounds, tuple(obstacles), zones, robots, tuple(tracks),
+                    waypoints, edges, step, radius, tick, verification_step, max_ticks, clearances, objective)

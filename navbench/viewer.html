@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Navigation benchmark</title>
+<style>
+:root{color-scheme:dark;--bg:#10181d;--panel:#172228;--edge:#32434b;--text:#edf3f0;--muted:#b1c3c3;--accent:#82e8c4}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1320px;margin:auto;padding:30px clamp(16px,4vw,55px) 44px}
+header{display:flex;align-items:end;justify-content:space-between;gap:16px;margin-bottom:22px}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,4vw,44px);letter-spacing:-.045em;line-height:1.12}
+h2{font-size:16px}.muted{color:var(--muted)}.layout{display:grid;grid-template-columns:1.35fr 1fr;gap:16px}
+section{background:var(--panel);border:1px solid var(--edge);border-radius:14px;padding:16px;min-width:0}
+canvas{width:100%;display:block;border-radius:9px}#map{height:440px}#chart{height:240px}
+.controls{display:flex;gap:12px;align-items:center;margin:12px 0 4px}
+button,select{font:inherit;color:var(--text);background:#263841;border:1px solid #455b62;border-radius:8px;padding:7px 12px}
+button{min-width:68px;cursor:pointer}input[type=range]{width:100%;accent-color:var(--accent)}output{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:63px;text-align:right}
+.legend{display:flex;flex-wrap:wrap;gap:5px 16px;margin:10px 0 0;padding:0;list-style:none}.legend span{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:0 0 14px}
+dt{font-size:12px;color:var(--muted)}dd{font-size:clamp(18px,2.5vw,24px);margin:0;font-variant-numeric:tabular-nums;white-space:nowrap}
+#robots{display:grid;gap:8px;margin-top:10px}.robot{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#status{color:#f8bb84;margin:7px 0}#status:empty{display:none}
+@media(max-width:850px){.layout{grid-template-columns:1fr}header{align-items:start;flex-direction:column}#map{height:360px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><p class="muted">Navigation benchmark</p><h1 id="title"></h1></div>
+<label for="plans">Reference trajectory <select id="plans"></select></label></header>
+<div class="layout">
+<section aria-label="Trajectory map">
+<canvas id="map" aria-label="Map with robot footprints, paths, obstacles and speed zones"></canvas>
+<div class="controls">
+<button id="play" type="button">Play</button>
+<input aria-label="Playback time" id="clock" type="range" min="0" max="0" step="0.01" value="0">
+<output for="clock" id="time"></output>
+</div>
+<ul class="legend" id="legend"></ul>
+<p id="status" role="status"></p>
+</section>
+<section aria-label="Trajectory measurements">
+<dl class="stats"><div><dt>Total distance</dt><dd id="distance">—</dd></div><div><dt>Clearance</dt><dd id="gap">—</dd></div><div><dt>Arrival time</dt><dd id="duration">—</dd></div></dl>
+<h2>Speed profile</h2>
+<p class="muted">Solid lines show speed. Dashed lines show active limits.</p>
+<canvas id="chart" aria-label="Robot speed in meters per second against time"></canvas>
+<div id="robots"></div>
+<p class="muted" id="runtime"></p>
+</section>
+</div>
+</main>
+<script id="dataset" type="application/json">__NAVBENCH_RESULT__</script>
+<script>
+const data = JSON.parse(document.querySelector('#dataset').textContent);
+const ids = ['title','plans','map','chart','play','clock','time','distance','gap','duration','runtime','legend','robots','status'];
+const ui = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
+const colors = ['#7deaca','#ffac7b','#aebdff','#f58ecf','#f6de89'];
+const color = i => colors[i % colors.length];
+const fixed = (n, digits=2) => Number(n).toFixed(digits);
+let plan, time = 0, playing = false, previous = 0;
+ui.title.textContent = data.name;
+ui.runtime.textContent = `${data.metrics.roadmap_nodes} graph nodes · ${fixed(data.metrics.total_s)} s planning · objective: ${data.objective}`;
+data.paths.forEach((path, i) => {
+  const option = document.createElement('option');
+  option.value = i;
+  option.textContent = `${fixed(data.objective === 'time' ? path.duration_s : path.length_m)} ${data.objective === 'time' ? 's' : 'm'} · ${fixed(path.clearance_m * 100, 1)} cm`;
+  ui.plans.append(option);
+});
+function legend(label, shade) {
+  const item = document.createElement('li'), swatch = document.createElement('span');
+  swatch.style.background = shade;
+  item.append(swatch, document.createTextNode(label));
+  ui.legend.append(item);
+}
+data.robots.forEach((robot, i) => legend(robot.id, color(i)));
+if (data.speed_zones.length) legend('Speed limit zone', '#866731');
+if (data.moving_obstacles.length) legend('Moving obstacle', '#f89199');
+
+function setup(canvas) {
+  const {width, height} = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  return {ctx, width, height};
+}
+function line(ctx, points, shade, width=1) {
+  ctx.beginPath(); points.forEach(([x,y], i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+  ctx.strokeStyle = shade; ctx.lineWidth = width; ctx.stroke();
+}
+function interval(rows, seconds) {
+  let lo=0, hi=rows.length-1;
+  while (hi-lo > 1) {
+    const m=(hi+lo)>>1;
+    if (rows[m][0] <= seconds) lo=m; else hi=m;
+  }
+  const delta=rows[hi][0]-rows[lo][0];
+  return [rows[lo], rows[hi], delta ? Math.max(0,Math.min(1,(seconds-rows[lo][0])/delta)) : 0];
+}
+function interpolate(a,b,r) {return a+(b-a)*r}
+function map() {
+  const {ctx, width, height} = setup(ui.map), [x0,y0,x1,y1] = data.bounds_m;
+  const scale = Math.min((width-22)/(x1-x0),(height-22)/(y1-y0));
+  const ox=(width-(x1-x0)*scale)/2, oy=(height+(y1-y0)*scale)/2;
+  const xy=(x,y)=>[ox+(x-x0)*scale,oy-(y-y0)*scale];
+  function rectangle([a,b,c,d], fill, stroke) {
+    const [x,y]=xy(a,d); ctx.fillStyle=fill;ctx.fillRect(x,y,(c-a)*scale,(d-b)*scale);
+    ctx.strokeStyle=stroke;ctx.strokeRect(x,y,(c-a)*scale,(d-b)*scale);
+  }
+  ctx.fillStyle='#111a20';ctx.fillRect(0,0,width,height);
+  rectangle(data.bounds_m,'#1d2b33','#536970');
+  data.obstacles_m.forEach(box=>rectangle(box,'#475961','#536970'));
+  data.speed_zones.forEach(([box,limit])=>{
+    rectangle(box,'#6b552c','#ae8a4b');
+    const [x,y]=xy(box[0],box[3]);ctx.fillStyle='#fff0be';ctx.font='11px system-ui';
+    if ((box[2]-box[0])*scale>45) ctx.fillText(`${limit} m/s`,x+4,y+13);
+  });
+  if (plan) {
+    const [a,b,f]=interval(plan.frames,time);
+    data.robots.forEach((robot,i)=>{
+      line(ctx,plan.frames.map(frame=>xy(...frame[1][i])),color(i),1.8);
+      const x=interpolate(a[1][i][0],b[1][i][0],f),y=interpolate(a[1][i][1],b[1][i][1],f);
+      const outline=robot.vertices_m.map(([px,py])=>xy(x+px,y+py));
+      ctx.beginPath();outline.forEach(([u,v],j)=>j?ctx.lineTo(u,v):ctx.moveTo(u,v));
+      ctx.closePath();ctx.fillStyle=color(i);ctx.fill();ctx.strokeStyle='#10181d';ctx.stroke();
+      const [u,v]=xy(x,y);
+      ctx.fillStyle=color(i);ctx.font='bold 12px system-ui';ctx.fillText(robot.id,u+8,v-8);
+    });
+  }
+  data.robots.forEach((robot,i)=>{
+    for (const [point, radius] of [[robot.start_m,3],[robot.goal_m,5]]) {
+      const [x,y]=xy(...point);ctx.beginPath();ctx.arc(x,y,radius,0,Math.PI*2);ctx.strokeStyle=color(i);ctx.stroke();
+    }
+  });
+  data.moving_obstacles.forEach(track=>{
+    const [a,b,f]=interval(track.samples,time), [x,y]=xy(interpolate(a[1],b[1],f),interpolate(a[2],b[2],f));
+    ctx.beginPath();ctx.arc(x,y,track.radius_m*scale,0,Math.PI*2);ctx.fillStyle='#f89199';ctx.fill();
+  });
+}
+function chart() {
+  const {ctx,width,height}=setup(ui.chart), left=42,right=width-15,top=15,bottom=height-31;
+  if (!plan) return;
+  const duration=Math.max(plan.duration_s,1), peak=Math.max(...data.robots.map(r=>r.max_velocity_mps))*1.05;
+  const xy=(t,v)=>[left+(right-left)*t/duration,bottom-(bottom-top)*v/peak];
+  ctx.font='11px system-ui';ctx.fillStyle='#b1c3c3';
+  for(let i=0;i<=4;i++){
+    const v=i*peak/4, y=xy(0,v)[1], t=i*duration/4, x=xy(t,0)[0];
+    line(ctx,[[left,y],[right,y]],'#32434b');ctx.fillText(fixed(v,1),8,y+4);
+    ctx.fillText(`${fixed(t,0)}s`,x-6,bottom+18);
+  }
+  data.robots.forEach((r,i)=>{
+    ctx.setLineDash([4,4]);line(ctx,plan.frames.map(([t, robots])=>xy(t,robots[i][3])),color(i),1);
+    ctx.setLineDash([]);line(ctx,plan.frames.map(([t, robots])=>xy(t,robots[i][2])),color(i),2);
+  });
+  const x=xy(time,0)[0];line(ctx,[[x,top],[x,bottom]],'#f6f8f5');
+}
+function draw() {
+  ui.clock.value=time;ui.time.value=`${fixed(time,1)} s`;map();chart();
+}
+function setPlan() {
+  plan=data.paths[Number(ui.plans.value)] || null;
+  time=0;playing=false;ui.play.textContent='Play';
+  ui.clock.max=plan?.duration_s || 0;
+  ui.play.disabled=ui.clock.disabled=!plan || plan.duration_s===0;
+  ui.plans.disabled=!plan;
+  ui.status.textContent=plan?'':'No trajectory meets the configured constraints and planning horizon.';
+  ui.distance.textContent=plan?`${fixed(plan.length_m)} m`:'—';
+  ui.duration.textContent=plan?`${fixed(plan.duration_s)} s`:'—';
+  ui.gap.textContent=plan?`${fixed(plan.clearance_m*100,1)} cm`:'—';
+  ui.robots.replaceChildren();
+  data.robots.forEach((r,i)=>{
+    const row=document.createElement('p'), name=document.createElement('strong'), details=document.createElement('span');
+    row.className='robot';name.style.color=color(i);name.textContent=r.id;
+    details.className='muted';
+    details.textContent=`${r.max_velocity_mps} m/s · +${r.max_acceleration_mps2} / −${r.max_deceleration_mps2} m/s²`;
+    row.append(name,details);ui.robots.append(row);
+  });
+  draw();
+}
+ui.plans.addEventListener('change',setPlan);
+ui.clock.addEventListener('input',()=>{time=Number(ui.clock.value);draw()});
+ui.play.addEventListener('click',()=>{
+  if(!plan) return;
+  playing=!playing;
+  if(playing){if(time>=plan.duration_s) time=0;previous=performance.now();requestAnimationFrame(animate)}
+  ui.play.textContent=playing?'Pause':'Play';
+});
+function animate(now){
+  if(!playing) return;
+  time=Math.min(plan.duration_s,time+(now-previous)/1000);previous=now;draw();
+  if(time>=plan.duration_s){playing=false;ui.play.textContent='Play'} else requestAnimationFrame(animate);
+}
+window.addEventListener('resize',draw);
+setPlan();
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "Synthetic occupancy grid",
+  "map": {
+    "bounds_m": [0, 0, 8, 6],
+    "occupancy": {"path": "synthetic-cells.json", "resolution_m": 0.8, "origin_m": [0.8, 1.4]},
+    "speed_zones": [{"bounds_m": [3.1, 1.2, 5.6, 2.7], "max_velocity_mps": 0.29}]
+  },
+  "robots": [
+    {
+      "id": "Quartz", "start_m": [1.1, 2.2], "goal_m": [6.9, 4.6],
+      "shape": {"type": "ellipse", "length_m": 0.63, "width_m": 0.38},
+      "max_velocity_mps": 1.12, "max_acceleration_mps2": 0.58, "max_deceleration_mps2": 0.73
+    }
+  ],
+  "search": {
+    "grid_step_m": 0.36, "connection_radius_m": 1.08, "tick_s": 0.4, "horizon_s": 42,
+    "objective": "length", "clearance_targets_m": [0.06, 0.14, 0.28]
+  }
+}
