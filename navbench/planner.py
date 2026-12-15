@@ -15,6 +15,7 @@ from scipy.spatial import cKDTree
 from .curves import Curve, curve_geometry, curve_profile
 from .motion import Turn, expand_zones, minkowski, profile, turn_profile
 from .scenario import EPS
+from .velocity_lattice import Geometry, VelocityEdge, VelocityMove, smooth_geometry
 
 @dataclass(frozen=True)
 class Step:
@@ -75,6 +76,7 @@ def forward_corners(nodes, yaws, edges):
 class Roadmap:
     def __init__(self, scenario, robot, nodes, edges):
         self.robot = robot
+        self.lattice = scenario.planner == "velocity_lattice"
         walls = sh.box(*scenario.bounds)
         obstacles = np.array([sh.box(*bounds) for bounds in scenario.obstacles] + [walls.boundary])
         tree = sh.STRtree(obstacles)
@@ -109,6 +111,8 @@ class Roadmap:
         edges = edges[np.min(self.node_gaps[edges], axis=1) >= floor - EPS]
         self.moves, self.ends, self.gaps = [], [], []
         self.outgoing = [[] for _ in nodes]
+        self.velocities = np.zeros(len(nodes))
+        transitions = []
 
         def add(a, b, gap, move):
             self.outgoing[a].append(len(self.moves))
@@ -124,7 +128,15 @@ class Roadmap:
                 (left[:, None] + vertices, right[:, None] + vertices), axis=1)))
             for (a, b), gap in zip(batch, gaps_for(sweeps), strict=True):
                 if gap >= floor - EPS:
-                    add(a, b, gap, profile(nodes[a], nodes[b], robot, self.zones[yaws[a]], scenario.tick))
+                    if self.lattice:
+                        segment = sh.LineString([nodes[a], nodes[b]])
+                        cap = min([robot.speed] + [limit for zone, limit in self.zones[yaws[a]]
+                                                  if zone.intersects(segment)])
+                        direction = np.array([np.cos(yaws[a]), np.sin(yaws[a])])
+                        reverse = np.dot(nodes[b] - nodes[a], direction) < 0
+                        transitions.append((a, b, gap, Geometry(np.array([nodes[a], nodes[b]]), reverse), cap))
+                    else:
+                        add(a, b, gap, profile(nodes[a], nodes[b], robot, self.zones[yaws[a]], scenario.tick))
 
         if self.turns:
             for group in groups:
@@ -148,25 +160,77 @@ class Roadmap:
                             add(a, b, gap, turn_profile(position, yaws[a], angle, robot, scenario.tick))
                             add(b, a, gap, turn_profile(position, yaws[b], -angle, robot, scenario.tick))
 
-        if robot.smooth_corners:
+        if self.lattice or robot.smooth_corners:
             for a, b, c in forward_corners(nodes, yaws, edges):
-                geometry = curve_geometry(nodes[a], nodes[b], nodes[c])
-                if geometry is None:
-                    continue
-                # Check the swept oriented footprint with a bound on its movement between samples.
-                rate = geometry.footprint_speed_bound(robot.radius)
-                intervals = int(np.clip(np.ceil(rate / floor), 32, 512))
-                samples = np.linspace(0.0, 1.0, intervals + 1)
-                positions, _ = geometry.at(samples)
-                shapes = sh.polygons(positions[:, None] + robot.vertices_at(geometry.yaw_at(samples)))
-                gap = float(gaps_for(shapes).min() - rate / (2 * intervals))
+                if self.lattice:
+                    geometry = smooth_geometry(nodes[a], nodes[b], nodes[c])
+                    if geometry is None:
+                        continue
+                    samples = geometry.swept_samples(robot.radius, floor)
+                    if samples is None:
+                        continue
+                    positions, headings, margin = samples
+                else:
+                    geometry = curve_geometry(nodes[a], nodes[b], nodes[c])
+                    if geometry is None:
+                        continue
+                    scale = geometry.footprint_speed_bound(robot.radius)
+                    intervals = int(np.clip(np.ceil(scale / floor), 32, 512))
+                    u = np.linspace(0, 1, intervals + 1)
+                    positions, _ = geometry.at(u)
+                    headings = geometry.yaw_at(u)
+                    margin = scale / (2 * intervals)
+                shapes = sh.polygons(positions[:, None] + robot.vertices_at(headings))
+                gap = float(gaps_for(shapes).min() - margin)
                 if gap < floor - EPS:
                     continue
-                # A curve that may touch a speed zone obeys that limit for the entire primitive.
-                hull = sh.MultiPoint(geometry.points).convex_hull
+                # These primitives obey a zone's speed limit throughout if they might touch it.
+                control = geometry.control if self.lattice else geometry.points
+                hull = sh.MultiPoint(control).convex_hull
                 cap = min([robot.speed] + [limit for zone, limit in self.zone_shapes
                                           if zone.distance(hull) <= robot.radius + EPS])
-                add(a, c, gap, curve_profile(geometry, robot, cap, scenario.tick))
+                if self.lattice:
+                    transitions.append((a, c, gap, geometry, cap))
+                else:
+                    add(a, c, gap, curve_profile(geometry, robot, cap, scenario.tick))
+
+        if self.lattice:
+            self.lift_velocities(scenario, transitions)
+
+    def lift_velocities(self, scenario, translations):
+        """Lift each physical pose to speed bins and keep valid dynamic transitions."""
+        levels = np.array(scenario.speed_fractions) * self.robot.speed
+        if self.robot.allow_reverse:
+            levels = np.r_[-levels[:0:-1], levels]
+        width = len(levels)
+        stopped = int(np.flatnonzero(levels == 0)[0])
+        self.velocities = np.tile(levels, len(self.nodes))
+        self.nodes = np.repeat(self.nodes, width, axis=0)
+        self.yaws = np.repeat(self.yaws, width)
+        self.node_gaps = np.repeat(self.node_gaps, width)
+        self.start = self.start * width + stopped
+        self.goals = tuple(goal * width + stopped for goal in self.goals)
+        self.goal_set = frozenset(self.goals)
+
+        turns = list(zip(self.ends, self.gaps, self.moves, strict=True))
+        self.unavailable = set()
+        self.moves, self.ends, self.gaps = [], [], []
+        self.outgoing = [[] for _ in self.nodes]
+
+        def add(a, b, gap, move):
+            self.outgoing[a].append(len(self.moves))
+            self.ends.append((int(a), int(b)))
+            self.gaps.append(float(gap))
+            self.moves.append(move)
+
+        for (a, b), gap, move in turns:
+            add(a * width + stopped, b * width + stopped, gap, move)
+        for a, b, gap, geometry, cap in translations:
+            sign = -1 if geometry.reverse else 1
+            admissible = np.flatnonzero((levels * sign >= 0) & (np.abs(levels) <= cap + EPS))
+            for u, v in product(admissible, repeat=2):
+                edge = VelocityEdge(geometry, self.robot, cap, levels[u], levels[v], scenario.tick, scenario.max_ticks)
+                add(a * width + u, b * width + v, gap, edge)
 
     def lower_bounds(self, gap):
         goals = [goal for goal in self.goals if self.node_gaps[goal] >= gap - EPS]
@@ -199,11 +263,25 @@ class Roadmap:
         node = -move - 1
         if self.node_gaps[node] < target - EPS:
             return
-        yield Step(state, state, -1, 0, node, 0.0, float(self.node_gaps[node]))
+        if self.velocities[node] == 0:
+            yield Step(state, state, -1, 0, node, 0.0, float(self.node_gaps[node]))
         if node not in self.goal_set:
             for i in self.outgoing[node]:
-                if self.gaps[i] >= target - EPS:
+                if self.gaps[i] >= target - EPS and self.resolve(i):
                     yield self.motion_step(state, i, 0, self.moves[i].length)
+
+    def resolve(self, index):
+        move = self.moves[index]
+        if not isinstance(move, VelocityEdge):
+            return True
+        if index in self.unavailable:
+            return False
+        certified = move.resolve()
+        if certified is None:
+            self.unavailable.add(index)
+            return False
+        self.moves[index] = certified
+        return True
 
     def motion_step(self, before, move, elapsed, length):
         offset = elapsed + 1
@@ -226,11 +304,15 @@ class Roadmap:
     def curving(self, step):
         return step.move >= 0 and isinstance(self.moves[step.move], Curve)
 
+    def velocity_move(self, step):
+        return step.move >= 0 and isinstance(self.moves[step.move], VelocityMove)
+
     def changes_heading(self, step):
-        return self.turning(step) or self.curving(step)
+        return (self.turning(step) or self.curving(step)
+                or (self.velocity_move(step) and len(self.moves[step.move].geometry.control) > 2))
 
     def yaw_at(self, step, times, tick):
-        if self.changes_heading(step):
+        if self.changes_heading(step) or self.velocity_move(step):
             return self.moves[step.move].yaw_at(np.asarray(times) + step.elapsed * tick)
         node = step.location if step.move < 0 else self.ends[step.move][0]
         return np.full(len(times), self.yaws[node])
@@ -253,12 +335,12 @@ class Roadmap:
         return limits
 
     def position_speed_bound(self, step):
-        if self.curving(step):
+        if self.curving(step) or self.velocity_move(step):
             return self.moves[step.move].speed_bound
         return 0.0 if step.move < 0 or self.turning(step) else self.robot.speed
 
     def angular_speed_bound(self, step):
-        if self.curving(step):
+        if self.curving(step) or self.velocity_move(step):
             return self.moves[step.move].angular_bound
         return self.robot.angular_limits[0] if self.turning(step) else 0.0
 
@@ -272,6 +354,8 @@ class Roadmap:
         if step.move < 0 or self.turning(step):
             return np.zeros((len(times), 2))
         motion = self.moves[step.move]
+        if self.velocity_move(step):
+            return motion.straight_acceleration(times + step.elapsed * tick)
         indices = np.searchsorted(motion.times, times + step.elapsed * tick, side="right") - 1
         direction = (motion.end - motion.start) / motion.length
         indices = np.clip(indices, 0, len(motion.accelerations) - 1)
@@ -298,11 +382,11 @@ def build_graph(scenario):
     return nodes, edges[np.all(inside[edges], axis=1)]
 
 
-def relative_clearance(first, second, acceleration, times, forbidden, radius=0):
-    # The quadratic trajectory stays within |a| dt²/8 of its chord on each phase.
+def relative_clearance(first, second, acceleration_bound, times, forbidden, radius=0):
+    # A trajectory with bounded acceleration stays within |a|max dt²/8 of its chord.
     relative = first - second
     chords = sh.linestrings(np.stack((relative[:-1], relative[1:]), axis=1))
-    error = np.linalg.norm(acceleration, axis=1) * np.diff(times)**2 / 8
+    error = acceleration_bound * np.diff(times)**2 / 8
     return float(np.min(sh.distance(chords, forbidden) - radius - error))
 
 
@@ -352,9 +436,18 @@ class Planner:
                            + first.robot.radius * first.angular_speed_bound(a)
                            + second.robot.radius * second.angular_speed_bound(b))
             return sampled_clearance(sh.distance(left_shape, right_shape), times, change_rate)
-        mid = (times[:-1] + times[1:]) / 2
-        acceleration = second.position_acceleration(b, mid, tick) - first.position_acceleration(a, mid, tick)
-        return relative_clearance(right_pos, left_pos, acceleration, times,
+        if self.scenario.planner == "velocity_lattice":
+            # Straight lattice moves have affine acceleration on a tick, so the extrema
+            # of the relative acceleration norm are at the two ends of the interval.
+            speed_change = (second.position_acceleration(b, times, tick)
+                            - first.position_acceleration(a, times, tick))
+            norms = np.linalg.norm(speed_change, axis=1)
+            bound = np.maximum(norms[:-1], norms[1:])
+        else:
+            mid = (times[:-1] + times[1:]) / 2
+            speed_change = second.position_acceleration(b, mid, tick) - first.position_acceleration(a, mid, tick)
+            bound = np.linalg.norm(speed_change, axis=1)
+        return relative_clearance(right_pos, left_pos, bound, times,
                                   self.pair_polygon(i, j, left_yaw[0], right_yaw[0]))
 
     def _track_gap(self, i, signature, tick_index):
@@ -378,9 +471,14 @@ class Planner:
                 separation = sampled_clearance(sh.distance(sh.points(obstacle), footprint) - track.radius,
                                                times, rate)
             else:
-                middle = (times[1:] + times[:-1]) / 2
-                separation = relative_clearance(obstacle, position, -road.position_acceleration(step, middle, tick),
-                                                times, sh.Polygon(road.robot.vertices_at(yaw[0])), track.radius)
+                if road.velocity_move(step):
+                    norm = np.linalg.norm(road.position_acceleration(step, times, tick), axis=1)
+                    bound = np.maximum(norm[:-1], norm[1:])
+                else:
+                    middle = (times[1:] + times[:-1]) / 2
+                    bound = np.linalg.norm(road.position_acceleration(step, middle, tick), axis=1)
+                separation = relative_clearance(obstacle, position, bound, times,
+                                                sh.Polygon(road.robot.vertices_at(yaw[0])), track.radius)
             gap = min(gap, separation)
         return gap
 
@@ -465,6 +563,7 @@ class Planner:
         gap = self.initial_gap()
         distances = np.zeros(len(self.maps))
         arrivals = np.zeros(len(self.maps))
+        primitives = [[] for _ in self.maps]
         for index, steps in enumerate(actions):
             gaps = [step.gap for step in steps]
             signatures = [self.signature(step) for step in steps]
@@ -474,6 +573,14 @@ class Planner:
             sampled = []
             for i, (road, step) in enumerate(zip(self.maps, steps, strict=True)):
                 distances[i] += step.added_length
+                if road.lattice and step.move >= 0 and step.elapsed == 0:
+                    a, b = road.ends[step.move]
+                    move = road.moves[step.move]
+                    kind = "pivot" if road.turning(step) else "curve" if road.changes_heading(step) else "straight"
+                    primitives[i].append({"kind": kind, "start_s": index * tick, "end_s": (index + move.ticks) * tick,
+                                          "start_m": road.nodes[a].tolist(), "end_m": road.nodes[b].tolist(),
+                                          "start_velocity_mps": float(road.velocities[a]),
+                                          "end_velocity_mps": float(road.velocities[b])})
                 if not road.is_goal(step.before) and road.is_goal(step.after):
                     arrivals[i] = (index + 1) * tick
                 positions, speeds = road.at(step, times[1:], tick)
@@ -483,9 +590,12 @@ class Planner:
                 frames.append([float(index * tick + t), list(robots)])
         if gap < target - EPS:
             raise RuntimeError("Scheduled trajectory violates clearance")
-        return {"length_m": float(distances.sum()), "arrival_s": arrivals.tolist(),
-                "duration_s": len(actions) * tick, "clearance_m": float(gap),
-                "target_m": target, "frames": frames}
+        result = {"length_m": float(distances.sum()), "arrival_s": arrivals.tolist(),
+                  "duration_s": len(actions) * tick, "clearance_m": float(gap),
+                  "target_m": target, "frames": frames}
+        if self.scenario.planner == "velocity_lattice":
+            result["primitives"] = primitives
+        return result
 
 
 def run(scenario):
@@ -515,6 +625,7 @@ def run(scenario):
         "moving_obstacles": [{"id": t.name, "radius_m": t.radius, "samples": t.samples.tolist()}
                              for t in scenario.tracks],
         "objective": scenario.objective,
+        "planner": scenario.planner,
         "clearance_targets_m": scenario.clearances,
         "metrics": {"build_s": built - started, "total_s": perf_counter() - started,
                     "expanded_states": planner.expanded, "roadmap_nodes": len(planner.maps[0].nodes)},

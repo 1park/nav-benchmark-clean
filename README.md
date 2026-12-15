@@ -33,6 +33,31 @@ Coordinates and quantities use SI units. The grid resolution controls how occupa
 
 For project-specific values, put configurations and map inputs under local/ and keep generated reports under runs/. Both directories are ignored by Git. Paths to occupancy files and track CSVs are relative to the configuration file.
 
+## Continuous-speed state lattice
+
+[The velocity lattice example](examples/synthetic-velocity-lattice.json) drives straight, rounds a corner, and continues straight without a stop at either join. Run it standalone in Python:
+
+~~~bash
+.venv/bin/python -m navbench examples/synthetic-velocity-lattice.json -o runs/lattice
+open runs/lattice/report.html
+~~~
+
+Enable this planner with these fields in the search object:
+
+~~~json
+{
+  "planner": "velocity_lattice",
+  "objective": "time",
+  "speed_fractions": [0, 0.30, 0.55, 0.75, 1.0]
+}
+~~~
+
+Each robot must use the differential motion model. The state includes x, y, yaw and signed longitudinal velocity. Speed fractions are relative to each robot's maximum speed. The planner starts and ends at rest. It can wait or pivot only in a state with zero speed, and reversing requires a stop before changing direction. Retain allow_reverse: false for forward-only paths. Curve primitives have zero curvature at both ends, so they can connect to straight primitives with continuous pose, linear velocity and angular velocity.
+
+Transitions use certified speed, acceleration, braking and angular limits. Any speed zone the swept footprint might touch caps that primitive's speed. Dynamic obstacles and other robots are checked along the timed trajectories. The result JSON lists each primitive and its signed entry and exit speeds. The HTML report shows the carried speed across joins.
+
+Time is minimized over the constructed position and heading graph, speed bins and action durations. Each transition uses the earliest certified tick duration for its boundary speeds. A coarser graph or coarser speed bins can exclude feasible trajectories. Include positive speed fractions below reduced zone limits when you need to carry speed through those zones. The existing rest_to_rest planner remains the default for old configurations.
+
 ## Motion model
 
 Set each robot's motion model separately. The default is holonomic, with fixed yaw and straight translation in any direction. For straight driving and in-place turns, use these robot fields alongside the existing footprint and linear limits:
@@ -50,7 +75,7 @@ Set each robot's motion model separately. The default is holonomic, with fixed y
 
 In differential mode, the robot drives along its body heading and turns in place at waypoints. Reverse actions are disabled by default. Set allow_reverse to true to add straight backward actions. Initial yaw is measured counterclockwise from +x. The robot may arrive at the goal in any heading. The HTML viewer shows the footprint turning and points along the robot's heading.
 
-To drive through an open corner while changing heading, add `"smooth_corners": true`. The planner can replace two straight links and the intervening pivot with one forward quadratic Bézier trajectory. Speed stays positive through the curve, and the footprint heading follows the tangent. Each curve starts and ends at rest. The planner can still use an in-place turn when a rounded corner is obstructed or when the selected objective favors it. The option defaults to false.
+In the rest_to_rest planner, to drive through an open corner while changing heading, add `"smooth_corners": true`. The planner can replace two straight links and the intervening pivot with one forward quadratic Bézier trajectory. Speed stays positive through the curve, and the footprint heading follows the tangent. Each curve starts and ends at rest. The planner can still use an in-place turn when a rounded corner is obstructed or when the selected objective favors it. The option defaults to false.
 
 Linear and angular speed, acceleration and braking limits govern the curved trajectories. If a curve may overlap a reduced-speed zone, it obeys that zone's limit throughout the curve. The planner checks clearance along curves, straight drives, pivots and waits. Solutions depend on the chosen graph, time grid and clearance targets.
 

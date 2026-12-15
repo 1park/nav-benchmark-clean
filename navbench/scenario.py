@@ -92,6 +92,8 @@ class Scenario:
     max_ticks: int
     clearances: tuple
     objective: str
+    planner: str = "rest_to_rest"
+    speed_fractions: tuple = (0.0, 0.35, 0.65, 1.0)
 
 
 def robot_from_json(spec):
@@ -198,6 +200,14 @@ def load(path):
     objective = options.get("objective", "length")
     if objective not in ("length", "time"):
         raise ValueError("objective must be length or time")
+    planner = options.get("planner", "rest_to_rest")
+    if planner not in ("rest_to_rest", "velocity_lattice"):
+        raise ValueError("planner must be rest_to_rest or velocity_lattice")
+    if planner == "velocity_lattice" and any(robot.drive != "differential" for robot in robots):
+        raise ValueError("velocity_lattice requires differential motion on every robot")
+    fractions = tuple(sorted({float(value) for value in options.get("speed_fractions", [0, 0.35, 0.65, 1])}))
+    if len(fractions) < 2 or fractions[0] != 0 or not all(0 <= value <= 1 for value in fractions):
+        raise ValueError("speed_fractions must include 0 and at least one positive fraction up to 1")
     clearances = tuple(sorted({positive(value, "clearance") for value in options["clearance_targets_m"]}))
     if not clearances:
         raise ValueError("Specify at least one positive clearance target")
@@ -220,4 +230,4 @@ def load(path):
                 or np.any(edges < 0) or np.any(edges >= len(waypoints)) or np.any(edges[:, 0] == edges[:, 1])):
             raise ValueError("edges must contain pairs of distinct waypoint indices")
     return Scenario(str(doc.get("name", path.stem)), bounds, tuple(obstacles), zones, robots, tuple(tracks),
-                    waypoints, edges, step, radius, tick, verification_step, max_ticks, clearances, objective)
+                    waypoints, edges, step, radius, tick, verification_step, max_ticks, clearances, objective, planner, fractions)

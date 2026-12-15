@@ -59,7 +59,8 @@ const color = i => colors[i % colors.length];
 const fixed = (n, digits=2) => Number(n).toFixed(digits);
 let plan, time = 0, playing = false, previous = 0;
 ui.title.textContent = data.name;
-ui.runtime.textContent = `${data.metrics.roadmap_nodes} graph nodes · ${fixed(data.metrics.total_s)} s planning · objective: ${data.objective}`;
+const method = data.planner === 'velocity_lattice' ? 'Velocity lattice · ' : '';
+ui.runtime.textContent = `${data.metrics.roadmap_nodes} graph nodes · ${fixed(data.metrics.total_s)} s planning · ${method}objective: ${data.objective}`;
 data.paths.forEach((path, i) => {
   const option = document.createElement('option');
   option.value = i;

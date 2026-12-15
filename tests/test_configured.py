@@ -219,3 +219,86 @@ def test_curve_caps_speed_for_a_zone_that_touches_the_corner():
     for move in curves:
         t = np.linspace(0, move.ticks * move.tick, 1001)
         assert move.at(t)[1].max() <= cap
+
+
+def test_velocity_lattice_carries_speed_from_straight_to_curve_to_straight():
+    from navbench.velocity_lattice import VelocityMove
+
+    scene = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    planner = Planner(scene)
+    target = min(scene.clearances)
+    actions = planner.solve(target)
+    assert actions
+    result = planner.record(actions, target)
+    moves = result["primitives"][0]
+    assert [move["kind"] for move in moves] == ["straight", "curve", "straight"]
+    for first, second in zip(moves[:-1], moves[1:], strict=True):
+        assert first["end_m"] == second["start_m"]
+        assert first["end_s"] == pytest.approx(second["start_s"])
+        assert first["end_velocity_mps"] == pytest.approx(second["start_velocity_mps"])
+        assert second["start_velocity_mps"] > 0
+    assert moves[0]["start_velocity_mps"] == 0
+    assert moves[-1]["end_velocity_mps"] == 0
+    road = planner.maps[0]
+    curve = next(road.moves[steps[0].move] for steps in actions
+                 if isinstance(road.moves[steps[0].move], VelocityMove) and road.changes_heading(steps[0]))
+    t = np.linspace(0, curve.duration, 2001)
+    position, speed = curve.at(t)
+    assert np.all(speed > 0)
+    assert np.max(speed) <= road.robot.speed
+    assert np.allclose(position[[0, -1]], [moves[1]["start_m"], moves[1]["end_m"]])
+    yaw = np.unwrap(curve.yaw_at(t))
+    angular = np.gradient(yaw, t, edge_order=2)
+    assert np.allclose(angular[[0, -1]], 0, atol=1e-5)
+    assert np.max(np.abs(angular)) <= road.robot.angular_limits[0]
+    assert np.max(np.abs(np.gradient(angular, t))) <= min(road.robot.angular_limits[1:])
+    linear = np.gradient(speed, t)
+    assert linear.max() <= road.robot.acceleration
+    assert linear.min() >= -road.robot.deceleration
+    baseline = replace(scene, planner="rest_to_rest",
+                       robots=(replace(scene.robots[0], smooth_corners=True),))
+    assert result["duration_s"] < run(baseline)["paths"][0]["duration_s"]
+
+
+def test_velocity_lattice_can_pivot_and_wait_only_at_zero_speed():
+    from navbench.motion import Turn
+
+    original = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    scene = replace(original, robots=(replace(original.robots[0], yaw=np.pi,
+                                             vertices=-original.robots[0].vertices),))
+    planner = Planner(scene)
+    road = planner.maps[0]
+    target = min(scene.clearances)
+    actions = planner.solve(target)
+    assert actions and isinstance(road.moves[actions[0][0].move], Turn)
+    for node, velocity in enumerate(road.velocities):
+        if velocity != 0:
+            choices = road.choices(road.at_node(node), target)
+            assert all(step.move >= 0 and not isinstance(road.moves[step.move], Turn) for step in choices)
+
+
+def test_velocity_lattice_speed_zone_caps_curve_and_its_join():
+    original = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    cap = 0.31
+    scene = replace(original, zones=(((3.2, 2.2, 4.6, 3.5), cap),), max_ticks=250)
+    path = run(scene)["paths"][0]
+    frames = np.asarray([frame[1][0] for frame in path["frames"]])
+    assert np.any(frames[:, 3] == cap)
+    assert np.all(frames[:, 2] <= frames[:, 3] + 1e-9)
+    for move in path["primitives"][0]:
+        if move["kind"] == "curve":
+            assert max(move["start_velocity_mps"], move["end_velocity_mps"]) <= cap
+
+
+def test_velocity_lattice_two_robot_crossing():
+    source = load(EXAMPLES / "synthetic-crossing.json")
+    robots = tuple(replace(robot, drive="differential", angular_limits=(1.2, 1.5, 1.6))
+                   for robot in source.robots)
+    scene = replace(source, robots=robots, planner="velocity_lattice", clearances=(0.07,))
+    result = run(scene)
+    path = result["paths"][0]
+    assert path["clearance_m"] >= scene.clearances[0]
+    assert path["length_m"] == pytest.approx(11.4)
+    for sequence in path["primitives"]:
+        assert sequence[0]["start_velocity_mps"] == sequence[-1]["end_velocity_mps"] == 0
+        assert any(part["end_velocity_mps"] > 0 for part in sequence)
