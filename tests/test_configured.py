@@ -154,3 +154,68 @@ def test_joint_clearance_during_turn_can_be_smaller_than_endpoints():
     assert len(turns) == 2
     assert any(planner.pair_gap(0, 1, (turn, tick, -1), wait) < scenario.clearances[0]
                for turn in turns for tick in range(road.moves[turn].ticks))
+
+
+def test_curve_rounds_corner_without_an_intermediate_stop():
+    from navbench.curves import Curve
+
+    scene = load(EXAMPLES / "synthetic-curve.json")
+    robot = scene.robots[0]
+    planner = Planner(scene)
+    target = min(scene.clearances)
+    actions = planner.solve(target)
+    used = {steps[0].move for steps in actions}
+    assert len(used) == 1
+    curve = planner.maps[0].moves[used.pop()]
+    assert isinstance(curve, Curve)
+
+    t = np.linspace(0, curve.ticks * curve.tick, 2001)
+    position, speed = curve.at(t)
+    yaw = np.unwrap(curve.yaw_at(t))
+    tangent = np.column_stack((np.cos(yaw), np.sin(yaw)))
+    assert np.all(np.sum(tangent[1:-1] * np.gradient(position, t, axis=0)[1:-1], axis=1) > 0)
+    assert np.all(speed[1:-1] > 0)
+    assert speed.max() <= robot.speed
+    omega = np.gradient(yaw, t)
+    alpha = np.gradient(omega, t)
+    assert np.max(np.abs(omega)) <= robot.angular_limits[0]
+    assert np.max(alpha) <= robot.angular_limits[1]
+    assert np.min(alpha) >= -robot.angular_limits[2]
+    acceleration = np.linalg.norm(np.gradient(tangent * speed[:, None], t, axis=0), axis=1)
+    assert acceleration.max() <= min(robot.acceleration, robot.deceleration)
+
+    unrounded = replace(scene, robots=(replace(robot, smooth_corners=False),))
+    smooth = planner.record(actions, target)
+    pivot = run(unrounded)["paths"][0]
+    assert smooth["length_m"] < pivot["length_m"]
+    assert smooth["duration_s"] < pivot["duration_s"]
+
+
+def test_blocked_corner_cut_uses_straight_drives_and_in_place_turn():
+    from navbench.curves import Curve
+    from navbench.motion import Turn
+
+    original = load(EXAMPLES / "synthetic-curve.json")
+    scene = replace(original, obstacles=((3.83, 2.73, 4.23, 3.0),))
+    planner = Planner(scene)
+    target = min(scene.clearances)
+    actions = planner.solve(target)
+    assert actions
+    used = [planner.maps[0].moves[steps[0].move] for steps in actions if steps[0].move >= 0]
+    assert any(isinstance(move, Turn) for move in used)
+    assert not any(isinstance(move, Curve) for move in used)
+    assert planner.record(actions, target)["clearance_m"] >= target
+
+
+def test_curve_caps_speed_for_a_zone_that_touches_the_corner():
+    from navbench.curves import Curve
+
+    original = load(EXAMPLES / "synthetic-curve.json")
+    cap = 0.24
+    scene = replace(original, zones=(((3.82, 2.73, 4.24, 3.05), cap),))
+    planner = Planner(scene)
+    curves = [move for move in planner.maps[0].moves if isinstance(move, Curve)]
+    assert curves
+    for move in curves:
+        t = np.linspace(0, move.ticks * move.tick, 1001)
+        assert move.at(t)[1].max() <= cap

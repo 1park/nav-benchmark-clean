@@ -1,0 +1,101 @@
+{
+  "name": "Synthetic forward-only curved corner",
+  "map": {
+    "bounds_m": [
+      0,
+      0,
+      7,
+      5
+    ],
+    "obstacles_m": [
+      [
+        2.8,
+        0.4,
+        4.8,
+        1.7
+      ]
+    ],
+    "waypoints_m": [
+      [
+        1.4,
+        2.4
+      ],
+      [
+        4.9,
+        2.4
+      ],
+      [
+        4.9,
+        4.1
+      ]
+    ],
+    "edges": [
+      [
+        0,
+        1
+      ],
+      [
+        1,
+        2
+      ]
+    ]
+  },
+  "robots": [
+    {
+      "id": "Indigo",
+      "start_m": [
+        1.4,
+        2.4
+      ],
+      "goal_m": [
+        4.9,
+        4.1
+      ],
+      "yaw_deg": 0,
+      "motion_model": "differential",
+      "allow_reverse": false,
+      "shape": {
+        "type": "polygon",
+        "vertices_m": [
+          [
+            -0.28,
+            -0.13
+          ],
+          [
+            0.09,
+            -0.16
+          ],
+          [
+            0.33,
+            0
+          ],
+          [
+            0.09,
+            0.16
+          ],
+          [
+            -0.28,
+            0.13
+          ]
+        ]
+      },
+      "max_velocity_mps": 0.84,
+      "max_acceleration_mps2": 0.65,
+      "max_deceleration_mps2": 0.71,
+      "max_angular_velocity_radps": 1.2,
+      "max_angular_acceleration_radps2": 1.5,
+      "max_angular_deceleration_radps2": 1.6,
+      "smooth_corners": true
+    }
+  ],
+  "search": {
+    "tick_s": 0.4,
+    "horizon_s": 30,
+    "objective": "time",
+    "clearance_targets_m": [
+      0.06,
+      0.22,
+      0.48
+    ]
+  }
+}

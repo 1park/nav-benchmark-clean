@@ -12,6 +12,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
+from .curves import Curve, curve_geometry, curve_profile
 from .motion import Turn, expand_zones, minkowski, profile, turn_profile
 from .scenario import EPS
 
@@ -56,6 +57,19 @@ def oriented_graph(nodes, edges, robot):
         nodes[sites], yaws, np.asarray([(indices[a], indices[b]) for a, b in translations], dtype=int).reshape(-1, 2),
         groups, indices[start_node, heading_key(robot.yaw)], tuple(groups[goal_node])
     )
+
+
+def forward_corners(nodes, yaws, edges):
+    incoming, outgoing = {}, {}
+    for a, b in edges:
+        direction = np.array([np.cos(yaws[a]), np.sin(yaws[a])])
+        if np.dot(direction, nodes[b] - nodes[a]) > EPS:
+            outgoing.setdefault(tuple(nodes[a]), []).append((a, b))
+            incoming.setdefault(tuple(nodes[b]), []).append((a, b))
+    for corner in incoming.keys() & outgoing.keys():
+        for (a, b), (_, c) in product(incoming[corner], outgoing[corner]):
+            if np.linalg.norm(nodes[a] - nodes[c]) > EPS:
+                yield a, b, c
 
 
 class Roadmap:
@@ -134,6 +148,26 @@ class Roadmap:
                             add(a, b, gap, turn_profile(position, yaws[a], angle, robot, scenario.tick))
                             add(b, a, gap, turn_profile(position, yaws[b], -angle, robot, scenario.tick))
 
+        if robot.smooth_corners:
+            for a, b, c in forward_corners(nodes, yaws, edges):
+                geometry = curve_geometry(nodes[a], nodes[b], nodes[c])
+                if geometry is None:
+                    continue
+                # Check the swept oriented footprint with a bound on its movement between samples.
+                rate = geometry.footprint_speed_bound(robot.radius)
+                intervals = int(np.clip(np.ceil(rate / floor), 32, 512))
+                samples = np.linspace(0.0, 1.0, intervals + 1)
+                positions, _ = geometry.at(samples)
+                shapes = sh.polygons(positions[:, None] + robot.vertices_at(geometry.yaw_at(samples)))
+                gap = float(gaps_for(shapes).min() - rate / (2 * intervals))
+                if gap < floor - EPS:
+                    continue
+                # A curve that may touch a speed zone obeys that limit for the entire primitive.
+                hull = sh.MultiPoint(geometry.points).convex_hull
+                cap = min([robot.speed] + [limit for zone, limit in self.zone_shapes
+                                          if zone.distance(hull) <= robot.radius + EPS])
+                add(a, c, gap, curve_profile(geometry, robot, cap, scenario.tick))
+
     def lower_bounds(self, gap):
         goals = [goal for goal in self.goals if self.node_gaps[goal] >= gap - EPS]
         if not goals:
@@ -189,8 +223,14 @@ class Roadmap:
     def turning(self, step):
         return step.move >= 0 and isinstance(self.moves[step.move], Turn)
 
+    def curving(self, step):
+        return step.move >= 0 and isinstance(self.moves[step.move], Curve)
+
+    def changes_heading(self, step):
+        return self.turning(step) or self.curving(step)
+
     def yaw_at(self, step, times, tick):
-        if self.turning(step):
+        if self.changes_heading(step):
             return self.moves[step.move].yaw_at(np.asarray(times) + step.elapsed * tick)
         node = step.location if step.move < 0 else self.ends[step.move][0]
         return np.full(len(times), self.yaws[node])
@@ -213,9 +253,13 @@ class Roadmap:
         return limits
 
     def position_speed_bound(self, step):
+        if self.curving(step):
+            return self.moves[step.move].speed_bound
         return 0.0 if step.move < 0 or self.turning(step) else self.robot.speed
 
     def angular_speed_bound(self, step):
+        if self.curving(step):
+            return self.moves[step.move].angular_bound
         return self.robot.angular_limits[0] if self.turning(step) else 0.0
 
     def breaks(self, step, tick):
@@ -301,7 +345,7 @@ class Planner:
         times = np.unique(np.r_[self.collision_times, first.breaks(a, tick), second.breaks(b, tick)])
         left_pos, right_pos = first.at(a, times, tick)[0], second.at(b, times, tick)[0]
         left_yaw, right_yaw = first.yaw_at(a, times, tick), second.yaw_at(b, times, tick)
-        if first.turning(a) or second.turning(b):
+        if first.changes_heading(a) or second.changes_heading(b):
             left_shape = sh.polygons(left_pos[:, None] + first.robot.vertices_at(left_yaw))
             right_shape = sh.polygons(right_pos[:, None] + second.robot.vertices_at(right_yaw))
             change_rate = (first.position_speed_bound(a) + second.position_speed_bound(b)
@@ -326,10 +370,11 @@ class Planner:
             obstacle = track.at(start + times)
             position = road.at(step, times, tick)[0]
             yaw = road.yaw_at(step, times, tick)
-            if road.turning(step):
+            if road.changes_heading(step):
                 footprint = sh.polygons(position[:, None] + road.robot.vertices_at(yaw))
                 track_speed = np.linalg.norm(np.diff(obstacle, axis=0), axis=1) / np.diff(times)
-                rate = track_speed + road.robot.radius * road.angular_speed_bound(step)
+                rate = (track_speed + road.position_speed_bound(step)
+                        + road.robot.radius * road.angular_speed_bound(step))
                 separation = sampled_clearance(sh.distance(sh.points(obstacle), footprint) - track.radius,
                                                times, rate)
             else:
@@ -464,6 +509,7 @@ def run(scenario):
         "speed_zones": scenario.zones,
         "robots": [{"id": r.name, "vertices_m": r.vertices.tolist(), "start_m": r.start, "goal_m": r.goal,
                     "yaw_rad": r.yaw, "motion_model": r.drive, "allow_reverse": r.allow_reverse,
+                    "smooth_corners": r.smooth_corners,
                     "max_velocity_mps": r.speed, "max_acceleration_mps2": r.acceleration,
                     "max_deceleration_mps2": r.deceleration} for r in scenario.robots],
         "moving_obstacles": [{"id": t.name, "radius_m": t.radius, "samples": t.samples.tolist()}

@@ -13,7 +13,7 @@ open runs/crossing/report.html
 
 Open the report directly in a browser. Select a trajectory and scrub or play it to see footprint positions, speed profiles and local speed limits. The output directory also contains result.json for analysis.
 
-The example files contain invented dimensions and parameters. [Synthetic crossing](examples/synthetic-crossing.json) uses an explicit waypoint graph. [Synthetic occupancy](examples/synthetic-occupancy.json) builds a graph from an occupancy grid. The [forward-only turn](examples/synthetic-forward-only.json) shows how to require turns instead of reversing.
+The example files contain invented dimensions and parameters. [Synthetic crossing](examples/synthetic-crossing.json) uses an explicit waypoint graph. [Synthetic occupancy](examples/synthetic-occupancy.json) builds a graph from an occupancy grid. The [forward-only turn](examples/synthetic-forward-only.json) and [smooth corner](examples/synthetic-curve.json) examples use differential drive.
 
 ## Configuration
 
@@ -50,6 +50,8 @@ Set each robot's motion model separately. The default is holonomic, with fixed y
 
 In differential mode, the robot drives along its body heading and turns in place at waypoints. Reverse actions are disabled by default. Set allow_reverse to true to add straight backward actions. Initial yaw is measured counterclockwise from +x. The robot may arrive at the goal in any heading. The HTML viewer shows the footprint turning and points along the robot's heading.
 
-Both models stop at each waypoint. The planner applies separate acceleration and braking limits and slows down before the footprint enters a reduced-speed zone. It checks clearance during straight drives, turns and waits. Solutions depend on the chosen graph, time grid and clearance targets.
+To drive through an open corner while changing heading, add `"smooth_corners": true`. The planner can replace two straight links and the intervening pivot with one forward quadratic Bézier trajectory. Speed stays positive through the curve, and the footprint heading follows the tangent. Each curve starts and ends at rest. The planner can still use an in-place turn when a rounded corner is obstructed or when the selected objective favors it. The option defaults to false.
+
+Linear and angular speed, acceleration and braking limits govern the curved trajectories. If a curve may overlap a reduced-speed zone, it obeys that zone's limit throughout the curve. The planner checks clearance along curves, straight drives, pivots and waits. Solutions depend on the chosen graph, time grid and clearance targets.
 
 Run the tests with `.venv/bin/python -m pytest -q`.
