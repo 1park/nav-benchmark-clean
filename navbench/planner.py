@@ -1,6 +1,6 @@
 """Joint A* over finite, dynamically feasible motion primitives."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from heapq import heappop, heappush
 from itertools import combinations, count, product
@@ -12,7 +12,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-from .motion import expand_zones, minkowski, profile
+from .motion import Turn, expand_zones, minkowski, profile, turn_profile
 from .scenario import EPS
 
 @dataclass(frozen=True)
@@ -26,46 +26,129 @@ class Step:
     gap: float
 
 
+def heading_key(yaw):
+    return round(float(yaw % (2 * np.pi)), 10) % round(2 * np.pi, 10)
+
+
+def oriented_graph(nodes, edges, robot):
+    """Use the direction of every incident edge as a candidate body heading."""
+    headings = [set() for _ in nodes]
+    translations = []
+    start_node = int(np.flatnonzero(np.all(nodes == robot.start, axis=1))[0])
+    goal_node = int(np.flatnonzero(np.all(nodes == robot.goal, axis=1))[0])
+    headings[start_node].add(heading_key(robot.yaw))
+    for a, b in np.vstack((edges, edges[:, ::-1])):
+        dx, dy = nodes[b] - nodes[a]
+        yaw = np.arctan2(dy, dx)
+        permitted = (yaw, yaw + np.pi) if robot.allow_reverse else (yaw,)
+        for theta in permitted:
+            key = heading_key(theta)
+            translations.append(((a, key), (b, key)))
+            headings[a].add(key)
+            headings[b].add(key)
+    pose_keys = [(node, yaw) for node, values in enumerate(headings) for yaw in sorted(values)]
+    indices = {key: i for i, key in enumerate(pose_keys)}
+    sites, yaws = map(np.asarray, zip(*pose_keys, strict=True))
+    groups = [[] for _ in nodes]
+    for pose, (site, _) in enumerate(pose_keys):
+        groups[site].append(pose)
+    return (
+        nodes[sites], yaws, np.asarray([(indices[a], indices[b]) for a, b in translations], dtype=int).reshape(-1, 2),
+        groups, indices[start_node, heading_key(robot.yaw)], tuple(groups[goal_node])
+    )
+
+
 class Roadmap:
     def __init__(self, scenario, robot, nodes, edges):
-        self.robot, self.nodes = robot, nodes
-        self.zones = expand_zones(robot, scenario.zones)
-        self.start, self.goal = (int(np.flatnonzero(np.all(nodes == p, axis=1))[0])
-                                 for p in (robot.start, robot.goal))
+        self.robot = robot
         walls = sh.box(*scenario.bounds)
         obstacles = np.array([sh.box(*bounds) for bounds in scenario.obstacles] + [walls.boundary])
         tree = sh.STRtree(obstacles)
-        geometry = sh.polygons(nodes[:, None] + robot.vertices)
-        distances = sh.distance(geometry, obstacles[tree.nearest(geometry)])
-        self.node_gaps = np.where(sh.covers(walls, geometry), distances, 0)
+        self.turns = robot.drive == "differential"
+        if self.turns:
+            occupied = tree.query(sh.points(nodes), predicate="intersects")[0]
+            free = np.ones(len(nodes), dtype=bool)
+            free[occupied] = False
+            edges = edges[np.all(free[edges], axis=1)]
+            nodes, yaws, edges, groups, self.start, self.goals = oriented_graph(nodes, edges, robot)
+        else:
+            yaws = np.full(len(nodes), robot.yaw)
+            self.start, goal = (int(np.flatnonzero(np.all(nodes == p, axis=1))[0])
+                                for p in (robot.start, robot.goal))
+            self.goals = (goal,)
+            edges = np.vstack((edges, edges[:, ::-1]))
+        self.nodes, self.yaws = nodes, yaws
+        self.goal_set = frozenset(self.goals)
+        self.zone_shapes = [(sh.box(*box), limit) for box, limit in scenario.zones]
+        self.zones = {yaw: expand_zones(replace(robot, vertices=robot.vertices_at(yaw)), scenario.zones)
+                      for yaw in np.unique(yaws)}
+
+        def gaps_for(geometry):
+            distances = sh.distance(geometry, obstacles[tree.nearest(geometry)])
+            return np.where(sh.covers(walls, geometry), distances, 0)
+
+        self.node_gaps = np.empty(len(nodes))
+        for index in range(0, len(nodes), 2048):
+            batch = slice(index, index + 2048)
+            self.node_gaps[batch] = gaps_for(sh.polygons(nodes[batch, None] + robot.vertices_at(yaws[batch])))
         floor = min(scenario.clearances)
         edges = edges[np.min(self.node_gaps[edges], axis=1) >= floor - EPS]
         self.moves, self.ends, self.gaps = [], [], []
         self.outgoing = [[] for _ in nodes]
+
+        def add(a, b, gap, move):
+            self.outgoing[a].append(len(self.moves))
+            self.ends.append((int(a), int(b)))
+            self.gaps.append(float(gap))
+            self.moves.append(move)
+
         for start in range(0, len(edges), 2048):
             batch = edges[start:start + 2048]
             left, right = nodes[batch[:, 0]], nodes[batch[:, 1]]
+            vertices = robot.vertices_at(yaws[batch[:, 0]])
             sweeps = sh.convex_hull(sh.multipoints(np.concatenate(
-                (left[:, None] + robot.vertices, right[:, None] + robot.vertices), axis=1)))
-            gaps = sh.distance(sweeps, obstacles[tree.nearest(sweeps)])
-            for (a, b), gap in zip(batch, gaps, strict=True):
-                if gap < floor - EPS:
+                (left[:, None] + vertices, right[:, None] + vertices), axis=1)))
+            for (a, b), gap in zip(batch, gaps_for(sweeps), strict=True):
+                if gap >= floor - EPS:
+                    add(a, b, gap, profile(nodes[a], nodes[b], robot, self.zones[yaws[a]], scenario.tick))
+
+        if self.turns:
+            for group in groups:
+                valid = [i for i in group if self.node_gaps[i] >= floor - EPS]
+                if len(valid) < 2:
                     continue
-                for i, j in ((a, b), (b, a)):
-                    self.outgoing[i].append(len(self.moves))
-                    self.ends.append((int(i), int(j)))
-                    self.gaps.append(float(gap))
-                    self.moves.append(profile(nodes[i], nodes[j], robot, self.zones, scenario.tick))
+                position = nodes[valid[0]]
+                reference = sh.Point(position)
+                circle_gap = float(reference.distance(obstacles[tree.nearest(reference)]) - robot.radius)
+                for a, b in combinations(valid, 2):
+                    ccw = yaws[b] - yaws[a]
+                    for angle in (ccw, ccw - 2 * np.pi):
+                        gap = circle_gap
+                        if circle_gap < max(scenario.clearances):
+                            pieces = max(1, int(np.ceil(abs(angle) / np.deg2rad(2))))
+                            yaw_samples = yaws[a] + np.linspace(0, angle, pieces + 1)
+                            shapes = sh.polygons(position + robot.vertices_at(yaw_samples))
+                            gap = float(max(circle_gap, gaps_for(shapes).min() -
+                                            robot.radius * abs(angle) / (2 * pieces)))
+                        if gap >= floor - EPS:
+                            add(a, b, gap, turn_profile(position, yaws[a], angle, robot, scenario.tick))
+                            add(b, a, gap, turn_profile(position, yaws[b], -angle, robot, scenario.tick))
 
     def lower_bounds(self, gap):
+        goals = [goal for goal in self.goals if self.node_gaps[goal] >= gap - EPS]
+        if not goals:
+            return np.full(len(self.nodes), np.inf), np.full(len(self.nodes), np.inf)
         edges = np.array(self.ends, dtype=int).reshape(-1, 2)
         allowed = np.asarray(self.gaps) >= gap - EPS
-        a, b = edges[allowed].T
+        unique, reverse = np.unique(edges[allowed], axis=0, return_inverse=True)
+        a, b = unique.T
 
         def distances(weights):
-            matrix = coo_matrix((np.asarray(weights)[allowed], (b, a)),
+            best = np.full(len(unique), np.inf)
+            np.minimum.at(best, reverse, np.asarray(weights)[allowed])
+            matrix = coo_matrix((best, (b, a)),
                                 shape=(len(self.nodes), len(self.nodes))).tocsr()
-            return dijkstra(matrix, indices=self.goal)
+            return dijkstra(matrix, indices=goals, min_only=True)
 
         return (distances([move.length for move in self.moves]),
                 distances([move.ticks for move in self.moves]))
@@ -83,7 +166,7 @@ class Roadmap:
         if self.node_gaps[node] < target - EPS:
             return
         yield Step(state, state, -1, 0, node, 0.0, float(self.node_gaps[node]))
-        if node != self.goal:
+        if node not in self.goal_set:
             for i in self.outgoing[node]:
                 if self.gaps[i] >= target - EPS:
                     yield self.motion_step(state, i, 0, self.moves[i].length)
@@ -99,12 +182,41 @@ class Roadmap:
             return np.broadcast_to(self.nodes[step.location], (len(times), 2)), np.zeros(len(times))
         return self.moves[step.move].at(np.asarray(times) + step.elapsed * tick)
 
-    def speed_limits(self, positions):
+    def is_goal(self, state):
+        move, _ = state
+        return move < 0 and -move - 1 in self.goal_set
+
+    def turning(self, step):
+        return step.move >= 0 and isinstance(self.moves[step.move], Turn)
+
+    def yaw_at(self, step, times, tick):
+        if self.turning(step):
+            return self.moves[step.move].yaw_at(np.asarray(times) + step.elapsed * tick)
+        node = step.location if step.move < 0 else self.ends[step.move][0]
+        return np.full(len(times), self.yaws[node])
+
+    def speed_limits(self, positions, yaws):
         limits = np.full(len(positions), self.robot.speed)
-        for shape, limit in self.zones:
-            covered = sh.intersects_xy(shape, *positions.T)
-            limits[covered] = np.minimum(limits[covered], limit)
+        moving_headings = np.unique(yaws)
+        for yaw in moving_headings:
+            rows = np.flatnonzero(yaws == yaw)
+            zones = self.zones.get(yaw)
+            if zones is None:
+                footprint = sh.polygons(positions[rows, None] + self.robot.vertices_at(yaw))
+                for shape, limit in self.zone_shapes:
+                    covered = sh.intersects(shape, footprint)
+                    limits[rows[covered]] = np.minimum(limits[rows[covered]], limit)
+                continue
+            for shape, limit in zones:
+                covered = sh.intersects_xy(shape, *positions[rows].T)
+                limits[rows[covered]] = np.minimum(limits[rows[covered]], limit)
         return limits
+
+    def position_speed_bound(self, step):
+        return 0.0 if step.move < 0 or self.turning(step) else self.robot.speed
+
+    def angular_speed_bound(self, step):
+        return self.robot.angular_limits[0] if self.turning(step) else 0.0
 
     def breaks(self, step, tick):
         if step.move < 0:
@@ -113,7 +225,7 @@ class Roadmap:
         return phases[(phases > EPS) & (phases < tick - EPS)]
 
     def position_acceleration(self, step, times, tick):
-        if step.move < 0:
+        if step.move < 0 or self.turning(step):
             return np.zeros((len(times), 2))
         motion = self.moves[step.move]
         indices = np.searchsorted(motion.times, times + step.elapsed * tick, side="right") - 1
@@ -150,14 +262,22 @@ def relative_clearance(first, second, acceleration, times, forbidden, radius=0):
     return float(np.min(sh.distance(chords, forbidden) - radius - error))
 
 
+def sampled_clearance(distances, times, change_rate):
+    # Each point between samples is at most half a sample interval from an endpoint.
+    bound = change_rate * np.diff(times) / 2
+    return float(np.min(np.minimum(distances[:-1], distances[1:]) - bound))
+
+
 class Planner:
     def __init__(self, scenario):
         self.scenario = scenario
         nodes, edges = build_graph(scenario)
         self.maps = [Roadmap(scenario, robot, nodes, edges) for robot in scenario.robots]
-        self.pairs = {(i, j): minkowski(road.robot.vertices, -other.robot.vertices)
-                      for (i, road), (j, other) in combinations(enumerate(self.maps), 2)}
-        self.collision_times = np.linspace(0, scenario.tick, max(1, int(np.ceil(scenario.tick / scenario.verification_step))) + 1)
+        self.pairs = tuple(combinations(range(len(self.maps)), 2))
+        angular_rates = [r.angular_limits[0] for r in scenario.robots if r.angular_limits]
+        step = min(scenario.verification_step, np.pi / (2 * max(angular_rates))) if angular_rates else scenario.verification_step
+        self.collision_times = np.linspace(0, scenario.tick, max(1, int(np.ceil(scenario.tick / step))) + 1)
+        self.pair_polygon = lru_cache(maxsize=8192)(self._pair_polygon)
         self.pair_gap = lru_cache(maxsize=100_000)(self._pair_gap)
         self.track_gap = lru_cache(maxsize=100_000)(self._track_gap)
         self.expanded = 0
@@ -171,15 +291,27 @@ class Planner:
         move, elapsed, location = signature
         return Step((), (), move, elapsed, location, 0.0, 0.0)
 
+    def _pair_polygon(self, i, j, left_yaw, right_yaw):
+        return minkowski(self.maps[i].robot.vertices_at(left_yaw), -self.maps[j].robot.vertices_at(right_yaw))
+
     def _pair_gap(self, i, j, left, right):
         first, second = self.maps[i], self.maps[j]
         a, b = self.for_signature(left), self.for_signature(right)
         tick = self.scenario.tick
         times = np.unique(np.r_[self.collision_times, first.breaks(a, tick), second.breaks(b, tick)])
+        left_pos, right_pos = first.at(a, times, tick)[0], second.at(b, times, tick)[0]
+        left_yaw, right_yaw = first.yaw_at(a, times, tick), second.yaw_at(b, times, tick)
+        if first.turning(a) or second.turning(b):
+            left_shape = sh.polygons(left_pos[:, None] + first.robot.vertices_at(left_yaw))
+            right_shape = sh.polygons(right_pos[:, None] + second.robot.vertices_at(right_yaw))
+            change_rate = (first.position_speed_bound(a) + second.position_speed_bound(b)
+                           + first.robot.radius * first.angular_speed_bound(a)
+                           + second.robot.radius * second.angular_speed_bound(b))
+            return sampled_clearance(sh.distance(left_shape, right_shape), times, change_rate)
         mid = (times[:-1] + times[1:]) / 2
-        acceleration = first.position_acceleration(a, mid, tick) - second.position_acceleration(b, mid, tick)
-        return relative_clearance(second.at(b, times, tick)[0], first.at(a, times, tick)[0],
-                                  -acceleration, times, self.pairs[i, j])
+        acceleration = second.position_acceleration(b, mid, tick) - first.position_acceleration(a, mid, tick)
+        return relative_clearance(right_pos, left_pos, acceleration, times,
+                                  self.pair_polygon(i, j, left_yaw[0], right_yaw[0]))
 
     def _track_gap(self, i, signature, tick_index):
         road = self.maps[i]
@@ -191,27 +323,39 @@ class Planner:
             switches = track.samples[:, 0] - start
             times = np.unique(np.r_[self.collision_times, road.breaks(step, tick),
                                     switches[(switches > 0) & (switches < tick)]])
-            # Track center minus robot center is tested against the robot footprint.
-            middle = (times[1:] + times[:-1]) / 2
-            gap = min(gap, relative_clearance(track.at(start + times), road.at(step, times, tick)[0],
-                                             -road.position_acceleration(step, middle, tick), times,
-                                             road.robot.polygon, track.radius))
+            obstacle = track.at(start + times)
+            position = road.at(step, times, tick)[0]
+            yaw = road.yaw_at(step, times, tick)
+            if road.turning(step):
+                footprint = sh.polygons(position[:, None] + road.robot.vertices_at(yaw))
+                track_speed = np.linalg.norm(np.diff(obstacle, axis=0), axis=1) / np.diff(times)
+                rate = track_speed + road.robot.radius * road.angular_speed_bound(step)
+                separation = sampled_clearance(sh.distance(sh.points(obstacle), footprint) - track.radius,
+                                               times, rate)
+            else:
+                middle = (times[1:] + times[:-1]) / 2
+                separation = relative_clearance(obstacle, position, -road.position_acceleration(step, middle, tick),
+                                                times, sh.Polygon(road.robot.vertices_at(yaw[0])), track.radius)
+            gap = min(gap, separation)
         return gap
+
+    def initial_gap(self):
+        gap = min(road.node_gaps[road.start] for road in self.maps)
+        for i, j in self.pairs:
+            a, b = self.maps[i], self.maps[j]
+            relative = sh.Point(b.nodes[b.start] - a.nodes[a.start])
+            gap = min(gap, self.pair_polygon(i, j, a.yaws[a.start], b.yaws[b.start]).distance(relative))
+        for road in self.maps:
+            footprint = sh.Polygon(road.robot.vertices_at(road.yaws[road.start]))
+            for track in self.scenario.tracks:
+                gap = min(gap, footprint.distance(sh.Point(track.at([0])[0] - road.nodes[road.start]))
+                          - track.radius)
+        return float(gap)
 
     def solve(self, target):
         maps, scenario = self.maps, self.scenario
         nodes = tuple(road.at_node(road.start) for road in maps)
-        goals = tuple(road.at_node(road.goal) for road in maps)
-        if any(min(road.node_gaps[road.start], road.node_gaps[road.goal]) < target - EPS for road in maps):
-            return None
-        for (i, j), polygon in self.pairs.items():
-            a, b = maps[i], maps[j]
-            if min(polygon.distance(sh.Point(b.nodes[right] - a.nodes[left]))
-                   for left, right in ((a.start, b.start), (a.goal, b.goal))) < target - EPS:
-                return None
-        if any(track.radius + target - EPS > road.robot.polygon.distance(
-                sh.Point(track.at([0])[0] - road.nodes[road.start]))
-               for road in maps for track in scenario.tracks):
+        if self.initial_gap() < target - EPS:
             return None
         bounds = [road.lower_bounds(target) for road in maps]
 
@@ -239,7 +383,7 @@ class Planner:
                 continue
             state, tick_index = current
             self.expanded += 1
-            if state == goals:
+            if all(road.is_goal(s) for road, s in zip(maps, state, strict=True)):
                 actions = []
                 while current in parent:
                     current, steps = parent[current]
@@ -270,16 +414,10 @@ class Planner:
     def record(self, actions, target):
         tick = self.scenario.tick
         times = self.collision_times
-        frames = [[0.0, [[*road.nodes[road.start], 0.0, road.speed_limits(road.nodes[[road.start]])[0]]
-                        for road in self.maps]]]
-        gap = min((road.node_gaps[road.start] for road in self.maps), default=np.inf)
-        for (i, j), polygon in self.pairs.items():
-            a, b = self.maps[i], self.maps[j]
-            gap = min(gap, polygon.distance(sh.Point(b.nodes[b.start] - a.nodes[a.start])))
-        for road in self.maps:
-            for track in self.scenario.tracks:
-                gap = min(gap, road.robot.polygon.distance(sh.Point(track.at([0])[0] - road.nodes[road.start]))
-                          - track.radius)
+        frames = [[0.0, [[*road.nodes[road.start], 0.0,
+                          road.speed_limits(road.nodes[[road.start]], road.yaws[[road.start]])[0],
+                          road.yaws[road.start]] for road in self.maps]]]
+        gap = self.initial_gap()
         distances = np.zeros(len(self.maps))
         arrivals = np.zeros(len(self.maps))
         for index, steps in enumerate(actions):
@@ -291,10 +429,11 @@ class Planner:
             sampled = []
             for i, (road, step) in enumerate(zip(self.maps, steps, strict=True)):
                 distances[i] += step.added_length
-                if step.before != road.at_node(road.goal) and step.after == road.at_node(road.goal):
+                if not road.is_goal(step.before) and road.is_goal(step.after):
                     arrivals[i] = (index + 1) * tick
                 positions, speeds = road.at(step, times[1:], tick)
-                sampled.append(np.column_stack((positions, speeds, road.speed_limits(positions))).tolist())
+                yaw = road.yaw_at(step, times[1:], tick)
+                sampled.append(np.column_stack((positions, speeds, road.speed_limits(positions, yaw), yaw)).tolist())
             for t, robots in zip(times[1:], zip(*sampled, strict=True), strict=True):
                 frames.append([float(index * tick + t), list(robots)])
         if gap < target - EPS:
@@ -324,6 +463,7 @@ def run(scenario):
         "obstacles_m": scenario.obstacles,
         "speed_zones": scenario.zones,
         "robots": [{"id": r.name, "vertices_m": r.vertices.tolist(), "start_m": r.start, "goal_m": r.goal,
+                    "yaw_rad": r.yaw, "motion_model": r.drive, "allow_reverse": r.allow_reverse,
                     "max_velocity_mps": r.speed, "max_acceleration_mps2": r.acceleration,
                     "max_deceleration_mps2": r.deceleration} for r in scenario.robots],
         "moving_obstacles": [{"id": t.name, "radius_m": t.radius, "samples": t.samples.tolist()}

@@ -102,3 +102,55 @@ def test_world_bounds_occupancy_resolution_search_grid_and_footprint_are_indepen
     assert last.clearances == (0.012,)
     assert last.robots[0].polygon.area > first.robots[0].polygon.area
     assert last.bounds == (0, 0, 11, 8)
+
+
+def test_forward_only_moves_along_heading_and_turns_at_rest():
+    scene = load(EXAMPLES / "synthetic-forward-only.json")
+    plan = run(scene)["paths"][0]
+    frames = np.asarray([sample[1][0] for sample in plan["frames"]])
+    times = np.asarray([sample[0] for sample in plan["frames"]])
+    delta = np.diff(frames[:, :2], axis=0)
+    yaw = frames[:-1, 4]
+    turn = np.abs(np.arctan2(np.sin(np.diff(frames[:, 4])), np.cos(np.diff(frames[:, 4]))))
+    moving = np.linalg.norm(delta, axis=1) > 1e-8
+    facing = np.column_stack((np.cos(yaw), np.sin(yaw)))
+    assert np.all(np.sum(facing[moving] * delta[moving], axis=1) > 0)
+    assert np.allclose(turn[moving], 0, atol=1e-8)
+    assert np.any(turn[~moving] > 1e-3)
+    assert np.max(turn / np.diff(times)) <= scene.robots[0].angular_limits[0] + 1e-8
+    assert plan["length_m"] == pytest.approx(5.2)
+
+
+def test_reverse_toggle_in_corridor_too_narrow_to_turn():
+    scene = load(EXAMPLES / "synthetic-forward-only.json")
+    robot = replace(scene.robots[0], start=(1.3, 2.0), goal=(4.7, 2.0))
+    scene = replace(scene, bounds=(0, 0, 6, 4),
+                    obstacles=((0, 0, 6, 1.74), (0, 2.26, 6, 4)),
+                    robots=(robot,), waypoints=np.array([robot.start, robot.goal]),
+                    edges=np.array([[0, 1]]), clearances=(0.06,))
+    assert not run(scene)["paths"]
+    reversed_scene = replace(scene, robots=(replace(robot, allow_reverse=True),))
+    plan = run(reversed_scene)["paths"][0]
+    frames = np.asarray([sample[1][0] for sample in plan["frames"]])
+    assert plan["length_m"] == pytest.approx(3.4)
+    assert plan["clearance_m"] >= scene.clearances[0]
+    assert np.all(np.cos(frames[:, 4]) < -0.99)
+
+
+def test_joint_clearance_during_turn_can_be_smaller_than_endpoints():
+    scene = load(EXAMPLES / "synthetic-forward-only.json")
+    base = scene.robots[0]
+    robot = replace(base, start=(2.0, 2.0), goal=(4.0, 2.0))
+    other_position = (2.0, 2.36)
+    other = replace(base, vertices=base.vertices * 0.16, start=other_position, goal=other_position)
+    scenario = replace(scene, robots=(robot, other), obstacles=(),
+                       waypoints=np.array([robot.start, robot.goal, other_position]),
+                       edges=np.array([[0, 1]]), clearances=(0.06,))
+    planner = Planner(scenario)
+    road, held = planner.maps
+    wait = (-1, 0, held.start)
+    assert planner.initial_gap() > scenario.clearances[0]
+    turns = [i for i in road.outgoing[road.start] if road.moves[i].length == 0]
+    assert len(turns) == 2
+    assert any(planner.pair_gap(0, 1, (turn, tick, -1), wait) < scenario.clearances[0]
+               for turn in turns for tick in range(road.moves[turn].ticks))

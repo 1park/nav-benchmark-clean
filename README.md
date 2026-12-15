@@ -13,7 +13,7 @@ open runs/crossing/report.html
 
 Open the report directly in a browser. Select a trajectory and scrub or play it to see footprint positions, speed profiles and local speed limits. The output directory also contains result.json for analysis.
 
-The example files contain invented dimensions and parameters. [Synthetic crossing](examples/synthetic-crossing.json) uses an explicit waypoint graph. [Synthetic occupancy](examples/synthetic-occupancy.json) builds a graph from an occupancy grid. Both can be used as templates.
+The example files contain invented dimensions and parameters. [Synthetic crossing](examples/synthetic-crossing.json) uses an explicit waypoint graph. [Synthetic occupancy](examples/synthetic-occupancy.json) builds a graph from an occupancy grid. The [forward-only turn](examples/synthetic-forward-only.json) shows how to require turns instead of reversing.
 
 ## Configuration
 
@@ -35,6 +35,21 @@ For project-specific values, put configurations and map inputs under local/ and 
 
 ## Motion model
 
-The planner uses fixed-yaw holonomic motion, with a stop at each waypoint. It applies separate acceleration and braking limits and slows down before any part of the footprint enters a reduced-speed zone. It checks clearance during actions using a conservative bound between sampled times. Reported solutions are based on the chosen graph, time grid and clearance targets.
+Set each robot's motion model separately. The default is holonomic, with fixed yaw and straight translation in any direction. For straight driving and in-place turns, use these robot fields alongside the existing footprint and linear limits:
+
+~~~json
+{
+  "motion_model": "differential",
+  "allow_reverse": false,
+  "yaw_deg": 90,
+  "max_angular_velocity_radps": 1.2,
+  "max_angular_acceleration_radps2": 1.5,
+  "max_angular_deceleration_radps2": 1.6
+}
+~~~
+
+In differential mode, the robot drives along its body heading and turns in place at waypoints. Reverse actions are disabled by default. Set allow_reverse to true to add straight backward actions. Initial yaw is measured counterclockwise from +x. The robot may arrive at the goal in any heading. The HTML viewer shows the footprint turning and points along the robot's heading.
+
+Both models stop at each waypoint. The planner applies separate acceleration and braking limits and slows down before the footprint enters a reduced-speed zone. It checks clearance during straight drives, turns and waits. Solutions depend on the chosen graph, time grid and clearance targets.
 
 Run the tests with `.venv/bin/python -m pytest -q`.

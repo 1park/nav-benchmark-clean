@@ -1,6 +1,6 @@
 """Rest-to-rest edge profiles with asymmetric longitudinal acceleration limits."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import shapely as sh
@@ -101,3 +101,35 @@ def profile(start, end, robot, zones, tick):
     scale = ticks * tick / times[-1]
     return Motion(start, end, np.array(times) * scale, np.array(distances), np.array(velocities) / scale,
                   np.array(accelerations) / scale**2, ticks)
+
+
+@dataclass(frozen=True)
+class Turn:
+    position: np.ndarray
+    yaw: float
+    angle: float
+    angular: Motion
+
+    length = 0.0
+
+    @property
+    def times(self):
+        return self.angular.times
+
+    @property
+    def ticks(self):
+        return self.angular.ticks
+
+    def at(self, time):
+        return np.broadcast_to(self.position, (len(time), 2)), np.zeros(len(time))
+
+    def yaw_at(self, time):
+        displacement, _ = self.angular.at(time)
+        return self.yaw + displacement[:, 0]
+
+
+def turn_profile(position, yaw, angle, robot, tick):
+    speed, acceleration, deceleration = robot.angular_limits
+    angular_robot = replace(robot, speed=speed, acceleration=acceleration, deceleration=deceleration)
+    angular = profile(np.zeros(2), np.array([angle, 0.0]), angular_robot, [], tick)
+    return Turn(position, yaw, angle, angular)

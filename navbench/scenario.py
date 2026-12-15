@@ -44,6 +44,19 @@ class Robot:
     speed: float
     acceleration: float
     deceleration: float
+    drive: str = "holonomic"
+    allow_reverse: bool = False
+    angular_limits: tuple | None = None
+
+    def vertices_at(self, yaw):
+        angle = np.asarray(yaw) - self.yaw
+        c, s = np.cos(angle), np.sin(angle)
+        x, y = self.vertices.T
+        return np.stack((c[..., None] * x - s[..., None] * y, s[..., None] * x + c[..., None] * y), axis=-1)
+
+    @property
+    def radius(self):
+        return float(np.linalg.norm(self.vertices, axis=1).max())
 
     @property
     def polygon(self):
@@ -100,12 +113,25 @@ def robot_from_json(spec):
     yaw = np.deg2rad(float(spec.get("yaw_deg", 0)))
     if not np.isfinite(yaw):
         raise ValueError("yaw_deg must be finite")
+    drive = spec.get("motion_model", "holonomic")
+    if drive not in ("holonomic", "differential"):
+        raise ValueError("motion_model must be holonomic or differential")
+    reverse = spec.get("allow_reverse", False)
+    if type(reverse) is not bool:
+        raise ValueError("allow_reverse must be true or false")
+    angular = None
+    if drive == "differential":
+        angular = tuple(positive(spec[key], key) for key in
+                        ("max_angular_velocity_radps", "max_angular_acceleration_radps2",
+                         "max_angular_deceleration_radps2"))
+    elif "allow_reverse" in spec:
+        raise ValueError("allow_reverse requires motion_model: differential")
     c, s = np.cos(yaw), np.sin(yaw)
     return Robot(str(spec["id"]), vertices @ np.array([[c, s], [-s, c]]), float(yaw),
                  point(spec["start_m"], "start_m"), point(spec["goal_m"], "goal_m"),
                  positive(spec["max_velocity_mps"], "max_velocity_mps"),
                  positive(spec["max_acceleration_mps2"], "max_acceleration_mps2"),
-                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"))
+                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"), drive, reverse, angular)
 
 
 def cell_boxes(mask, scale, offset):

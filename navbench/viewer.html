@@ -121,10 +121,19 @@ function map() {
     data.robots.forEach((robot,i)=>{
       line(ctx,plan.frames.map(frame=>xy(...frame[1][i])),color(i),1.8);
       const x=interpolate(a[1][i][0],b[1][i][0],f),y=interpolate(a[1][i][1],b[1][i][1],f);
-      const outline=robot.vertices_m.map(([px,py])=>xy(x+px,y+py));
+      const initial=robot.yaw_rad || 0;
+      const startYaw=a[1][i][4] ?? initial,endYaw=b[1][i][4] ?? initial;
+      const delta=endYaw-startYaw;
+      const yaw=startYaw+f*Math.atan2(Math.sin(delta),Math.cos(delta));
+      const c=Math.cos(yaw-initial),s=Math.sin(yaw-initial);
+      const outline=robot.vertices_m.map(([px,py])=>xy(x+c*px-s*py,y+s*px+c*py));
       ctx.beginPath();outline.forEach(([u,v],j)=>j?ctx.lineTo(u,v):ctx.moveTo(u,v));
       ctx.closePath();ctx.fillStyle=color(i);ctx.fill();ctx.strokeStyle='#10181d';ctx.stroke();
       const [u,v]=xy(x,y);
+      if (robot.motion_model === 'differential') {
+        const reach=Math.max(...robot.vertices_m.map(([px,py])=>Math.hypot(px,py)));
+        line(ctx,[[u,v],xy(x+reach*Math.cos(yaw),y+reach*Math.sin(yaw))],'#111a20',1.2);
+      }
       ctx.fillStyle=color(i);ctx.font='bold 12px system-ui';ctx.fillText(robot.id,u+8,v-8);
     });
   }
