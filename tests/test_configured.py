@@ -301,4 +301,84 @@ def test_velocity_lattice_two_robot_crossing():
     assert path["length_m"] == pytest.approx(11.4)
     for sequence in path["primitives"]:
         assert sequence[0]["start_velocity_mps"] == sequence[-1]["end_velocity_mps"] == 0
-        assert any(part["end_velocity_mps"] > 0 for part in sequence)
+
+
+def test_long_collinear_actions_cruise_and_keep_clearance():
+    from navbench.motion import Motion
+
+    source = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    points = np.column_stack((np.linspace(0.9, 5.7, 13), np.full(13, 1.5)))
+    robot = replace(source.robots[0], start=tuple(points[0]), goal=tuple(points[-1]))
+    scene = replace(source, robots=(robot,), obstacles=(), zones=(), tick=0.17, waypoints=points,
+                    edges=np.column_stack((np.arange(12), np.arange(1, 13))), clearances=(0.06,))
+    planner = Planner(scene)
+    actions = planner.solve(scene.clearances[0])
+    plan = planner.record(actions, scene.clearances[0])
+    assert [part["kind"] for part in plan["primitives"][0]] == ["straight"]
+    assert plan["length_m"] == pytest.approx(4.8)
+    speeds = np.array([frame[1][0][2] for frame in plan["frames"]])
+    assert np.count_nonzero(speeds >= robot.speed - 1e-8) >= 15
+    move = planner.maps[0].moves[actions[0][0].move]
+    assert isinstance(move, Motion)
+    assert move.speeds[[0, -1]].tolist() == [0, 0]
+
+
+def test_off_grid_endpoints_use_exact_axis_in_narrow_corridor():
+    source = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    robot = replace(source.robots[0], start=(0.7, 1.13), goal=(3.9, 1.13))
+    scene = replace(source, robots=(robot,), bounds=(0., 0., 4.6, 2.), edges=None,
+                    waypoints=np.empty((0, 2)), grid_step=0.21, connection_radius=0.31,
+                    obstacles=((0, 0, 4.6, 0.9), (0, 1.36, 4.6, 2)),
+                    clearances=(0.065,))
+    result = run(scene)
+    path = result["paths"][0]
+    xyz = np.array([frame[1][0] for frame in path["frames"]])
+    assert np.allclose(xyz[:, 1], robot.start[1])
+    assert path["clearance_m"] == pytest.approx(0.07)
+    assert path["clearance_components_m"]["static_and_boundary"] == pytest.approx(0.07)
+
+
+def test_straight_profile_crosses_slow_zone_with_local_braking():
+    from navbench.motion import straight_lattice_profile
+
+    source = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    robot = source.robots[0]
+    move = straight_lattice_profile(np.array([0., 0]), np.array([6., 0]), robot,
+                                   ((2.2, 3.4, 0.29),), 0, 0, 0.19, 150)
+    time = np.linspace(0, move.duration, 4001)
+    positions, speeds = move.at(time)
+    inside = (2.2 <= positions[:, 0]) & (positions[:, 0] <= 3.4)
+    assert speeds[inside].max() <= 0.29 + 1e-9
+    assert speeds[~inside].max() > 0.7
+    assert move.accelerations.max() <= robot.acceleration + 1e-9
+    assert move.accelerations.min() >= -robot.deceleration - 1e-9
+    assert move.duration == pytest.approx(move.ticks * 0.19)
+
+
+def test_velocity_lattice_enforces_final_heading():
+    source = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    requested = 2.21
+    robot = replace(source.robots[0], goal_yaw=requested)
+    scene = replace(source, robots=(robot,), clearances=(0.06,))
+    result = run(scene)
+    path = result["paths"][0]
+    final = path["frames"][-1][1][0]
+    assert final[:2] == pytest.approx(robot.goal)
+    assert final[2] == pytest.approx(0)
+    assert np.arctan2(np.sin(final[4] - requested), np.cos(final[4] - requested)) == pytest.approx(0, abs=1e-9)
+    assert path["primitives"][0][-1]["kind"] == "pivot"
+
+
+def test_velocity_lattice_enforces_centripetal_acceleration():
+    from navbench.velocity_lattice import smooth_geometry, velocity_profile
+
+    source = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    curve = smooth_geometry(*np.array([[0.7, 0.7], [3.4, 0.7], [3.4, 2.5]]))
+    fast = source.robots[0]
+    restricted = replace(fast, centripetal_limit=0.038)
+    unrestricted = velocity_profile(curve, fast, fast.speed, 0.12, 0.12, source.tick, source.max_ticks)
+    move = velocity_profile(curve, restricted, restricted.speed, 0.12, 0.12, source.tick, source.max_ticks)
+    time = np.linspace(0, move.duration, 3001)
+    angular = np.gradient(np.unwrap(move.yaw_at(time)), time, edge_order=2)
+    assert (np.abs(angular) * move.at(time)[1]).max() <= restricted.centripetal_limit + 1e-7
+    assert move.duration > unrestricted.duration

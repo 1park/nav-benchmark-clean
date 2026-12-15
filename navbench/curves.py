@@ -112,7 +112,9 @@ def curve_profile(geometry, robot, speed_cap, tick):
     velocity = float(np.max(maximum * phase_speed))
     acceleration = float(np.max(np.linalg.norm(geometry.second) * phase_speed**2 + maximum * phase_accel))
     angular_speed, angular_accel, angular_brake = robot.angular_limits
-    duration = max(velocity / speed_cap, np.sqrt(acceleration / min(robot.acceleration, robot.deceleration)),
+    lateral = float(np.max(maximum * phase_speed**2 * curvature))
+    minimum_time_from_turn = np.sqrt(lateral / robot.centripetal_limit) if robot.centripetal_limit else 0.0
+    duration = max(minimum_time_from_turn, velocity / speed_cap, np.sqrt(acceleration / min(robot.acceleration, robot.deceleration)),
                    omega / angular_speed, np.sqrt(alpha / min(angular_accel, angular_brake)))
     ticks = max(1, int(np.ceil(duration / tick)))
     length = quad(lambda value: np.linalg.norm(geometry.at(value)[1]), 0, 1)[0]

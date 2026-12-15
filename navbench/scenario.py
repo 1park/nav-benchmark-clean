@@ -48,6 +48,8 @@ class Robot:
     allow_reverse: bool = False
     angular_limits: tuple | None = None
     smooth_corners: bool = False
+    centripetal_limit: float | None = None
+    goal_yaw: float | None = None
 
     def vertices_at(self, yaw):
         angle = np.asarray(yaw) - self.yaw
@@ -132,12 +134,19 @@ def robot_from_json(spec):
                          "max_angular_deceleration_radps2"))
     elif "allow_reverse" in spec or "smooth_corners" in spec:
         raise ValueError("allow_reverse and smooth_corners require motion_model: differential")
+    goal_yaw = np.deg2rad(float(spec["goal_yaw_deg"])) if "goal_yaw_deg" in spec else None
+    if goal_yaw is not None and (drive != "differential" or not np.isfinite(goal_yaw)):
+        raise ValueError("goal_yaw_deg requires differential motion and a finite angle")
+    lateral = spec.get("max_accel_centripetal")
+    if lateral is not None and drive != "differential":
+        raise ValueError("max_accel_centripetal requires differential motion")
+    lateral = positive(lateral, "max_accel_centripetal") if lateral is not None else None
     c, s = np.cos(yaw), np.sin(yaw)
     return Robot(str(spec["id"]), vertices @ np.array([[c, s], [-s, c]]), float(yaw),
                  point(spec["start_m"], "start_m"), point(spec["goal_m"], "goal_m"),
                  positive(spec["max_velocity_mps"], "max_velocity_mps"),
                  positive(spec["max_acceleration_mps2"], "max_acceleration_mps2"),
-                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"), drive, reverse, angular, smooth_corners)
+                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"), drive, reverse, angular, smooth_corners, lateral, goal_yaw)
 
 
 def cell_boxes(mask, scale, offset):

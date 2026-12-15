@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from math import comb
+from math import ceil, comb, sqrt
 
 import numpy as np
 from scipy.integrate import quad
 
+from .motion import straight_lattice_profile
 from .scenario import EPS, Robot
 
 
@@ -54,9 +55,18 @@ class Geometry:
         return magnitude(evaluate(self.derivatives[1], [0.0, 1.0]))
 
     @cached_property
+    def chord(self):
+        return float(magnitude(self.control[-1] - self.control[0]))
+
+    @cached_property
+    def heading_change(self):
+        yaw = self.yaw_at(np.array([0.0, 1.0]))
+        return abs(float(np.arctan2(np.sin(yaw[1] - yaw[0]), np.cos(yaw[1] - yaw[0]))))
+
+    @cached_property
     def length(self):
         if len(self.control) == 2:
-            return float(magnitude(self.control[1] - self.control[0]))
+            return self.chord
         return quad(lambda u: magnitude(evaluate(self.derivatives[1], u)), 0, 1, epsabs=1e-9)[0]
 
     def yaw_at(self, u):
@@ -82,19 +92,23 @@ class Geometry:
         dot = np.sum(a * b, axis=-1)
         uncertainty = ea * nb + na * eb + ea * eb
         tangent_low, tangent_high = multiply_bounds(dot - uncertainty, dot + uncertainty, 1 / hi, 1 / lo)
-        cross_ab = np.abs(cross(a, b)) + uncertainty
-        cross_ac = np.abs(cross(a, c)) + ea * nc + na * ec + ea * ec
-        yaw_rate = cross_ab / lo**2
-        yaw_accel = cross_ac / lo**2 + 2 * cross_ab * (np.abs(dot) + uncertainty) / lo**4
-        return lo, hi, tangent_low, tangent_high, yaw_rate, yaw_accel
+        cross_ab = cross(a, b)
+        cross_ac = cross(a, c)
+        error_ac = ea * nc + na * ec + ea * ec
+        yaw_low, yaw_high = multiply_bounds(cross_ab - uncertainty, cross_ab + uncertainty, 1 / hi**2, 1 / lo**2)
+        alpha_low, alpha_high = multiply_bounds(cross_ac - error_ac, cross_ac + error_ac, 1 / hi**2, 1 / lo**2)
+        product_low, product_high = multiply_bounds(cross_ab - uncertainty, cross_ab + uncertainty,
+                                                    dot - uncertainty, dot + uncertainty)
+        correction_low, correction_high = multiply_bounds(product_low, product_high, 2 / hi**4, 2 / lo**4)
+        return lo, hi, tangent_low, tangent_high, yaw_low, yaw_high, alpha_low - correction_high, alpha_high - correction_low
 
     def swept_samples(self, radius, clearance):
         u = np.linspace(0, 1, 65)
         bounds = self.interval_bounds(u[:-1], u[1:])
         if bounds is None:
             return None
-        _, position_rate, _, _, yaw_rate, _ = bounds
-        rate = float(np.max(position_rate + radius * yaw_rate))
+        _, position_rate, _, _, yaw_low, yaw_high, _, _ = bounds
+        rate = float(np.max(position_rate + radius * np.maximum(-yaw_low, yaw_high)))
         intervals = int(np.clip(np.ceil(rate / clearance), 32, 512))
         u = np.linspace(0, 1, intervals + 1)
         return evaluate(self.control, u), self.yaw_at(u), rate / (2 * intervals)
@@ -117,8 +131,39 @@ def timing_coefficients(start_slope, end_slope):
 
 
 def timing_at(q, coefficients):
-    a, b, c = coefficients
-    return q * (a + q * (b + c * q)), a + q * (2 * b + 3 * c * q), 2 * b + 6 * c * q
+    if len(coefficients) == 3:
+        a, b, c = coefficients
+        return q * (a + q * (b + c * q)), a + q * (2 * b + 3 * c * q), 2 * b + 6 * c * q
+    a, b, c, d, e = coefficients
+    return (q * (a + q * (b + q * (c + q * (d + e * q)))),
+            a + q * (2 * b + q * (3 * c + q * (4 * d + 5 * e * q))),
+            2 * b + q * (6 * c + q * (12 * d + 20 * e * q)))
+
+
+def timing_extrema(q, coefficients):
+    _, speed, acceleration = timing_at(q, coefficients)
+    vmin = np.minimum(speed[:-1], speed[1:])
+    vmax = np.maximum(speed[:-1], speed[1:])
+    amin = np.minimum(acceleration[:-1], acceleration[1:])
+    amax = np.maximum(acceleration[:-1], acceleration[1:])
+    if len(coefficients) == 3:
+        _, b, c = coefficients
+        if c:
+            critical = timing_at(np.clip(-b / (3 * c), q[:-1], q[1:]), coefficients)[1]
+            vmin = np.minimum(vmin, critical)
+            vmax = np.maximum(vmax, critical)
+    else:
+        _, b, c, d, e = coefficients
+        for polynomial, derivative, low, high in (([2 * b, 6 * c, 12 * d, 20 * e], 1, vmin, vmax),
+                                                    ([6 * c, 24 * d, 60 * e], 2, amin, amax)):
+            for root in np.polynomial.polynomial.polyroots(polynomial):
+                if abs(root.imag) < EPS and 0 < root.real < 1:
+                    point = float(root.real)
+                    index = np.searchsorted(q, point, side="right") - 1
+                    value = timing_at(point, coefficients)[derivative]
+                    low[index] = min(low[index], value)
+                    high[index] = max(high[index], value)
+    return vmin, vmax, amin, amax
 
 
 @dataclass(frozen=True)
@@ -155,61 +200,96 @@ class VelocityMove:
         u = timing_at(q, self.coefficients)[0]
         return self.geometry.yaw_at(np.clip(u, 0, 1))
 
-    def straight_acceleration(self, time):
-        q = np.clip(np.asarray(time) / self.duration, 0, 1)
-        rate = timing_at(q, self.coefficients)[2] / self.duration**2
-        return rate[:, None] * (self.geometry.control[-1] - self.geometry.control[0])
+
+
+def required_duration(geometry, coefficients, limits):
+    """Bound whole-interval motion limits in normalized time."""
+    cap, acceleration, brake, angular_speed, angular_accel, lateral = limits
+    q = np.linspace(0, 1, 33)
+    u = timing_at(q, coefficients)[0]
+    low, high, accel_low, accel_high = timing_extrema(q, coefficients)
+    if low.min() < -EPS:
+        return np.inf, 0.0, 0.0
+    rate_low, rate_high = np.maximum(low, 0), high
+    bounds = geometry.interval_bounds(np.clip(u[:-1], 0, 1), np.clip(u[1:], 0, 1))
+    if bounds is None:
+        return np.inf, 0.0, 0.0
+    speed_low, speed_high, tangent_low, tangent_high, yaw_low, yaw_high, alpha_low, alpha_high = bounds
+    yaw_rate = np.maximum(-yaw_low, yaw_high)
+    speed = float(np.max(speed_high * rate_high))
+    omega = float(np.max(yaw_rate * rate_high))
+    centripetal = float(np.max(speed_high * yaw_rate * rate_high**2))
+    a0, a1 = multiply_bounds(tangent_low, tangent_high, rate_low**2, rate_high**2)
+    b0, b1 = multiply_bounds(speed_low, speed_high, accel_low, accel_high)
+    alpha0, alpha1 = multiply_bounds(alpha_low, alpha_high, rate_low**2, rate_high**2)
+    alpha2, alpha3 = multiply_bounds(yaw_low, yaw_high, accel_low, accel_high)
+    alpha = float(np.max(np.maximum(-(alpha0 + alpha2), alpha1 + alpha3)))
+    elapsed = max(speed / cap, omega / angular_speed, sqrt(centripetal / lateral),
+                  sqrt(max(0, float((a1 + b1).max())) / acceleration),
+                  sqrt(max(0, -float((a0 + b0).min())) / brake), sqrt(alpha / angular_accel))
+    return elapsed, speed, omega
 
 
 def certify(geometry, coefficients, duration, limits):
-    """Test limits for whole intervals using derivative bounds of geometry and timing."""
-    cap, acceleration, brake, angular_speed, angular_accel = limits
-    curved = len(geometry.control) > 2
-    q = np.linspace(0, 1, 33) if curved else np.array([0.0, 1.0])
-    _, b, c = coefficients
-    vertex = np.clip(-b / (3 * c), q[:-1], q[1:]) if c else q[:-1]
-    u, rate, accel = timing_at(q, coefficients)
-    middle = timing_at(vertex, coefficients)[1]
-    low = np.minimum(np.minimum(rate[:-1], rate[1:]), middle)
-    high = np.maximum(np.maximum(rate[:-1], rate[1:]), middle)
-    if low.min() < -EPS:
+    cap, acceleration, brake, angular_speed, angular_accel, lateral = limits
+    # Reject infeasible candidates cheaply before computing whole-interval bounds.
+    q = np.linspace(0, 1, 9)
+    u, rate, change = timing_at(q, coefficients)
+    if rate.min() < -EPS:
         return None
-    rate_low, rate_high = np.maximum(low, 0) / duration, high / duration
-    accel_low = np.minimum(accel[:-1], accel[1:]) / duration**2
-    accel_high = np.maximum(accel[:-1], accel[1:]) / duration**2
-    if curved:
-        bounds = geometry.interval_bounds(np.clip(u[:-1], 0, 1), np.clip(u[1:], 0, 1))
-        if bounds is None:
-            return None
-        speed_low, speed_high, tangent_low, tangent_high, yaw_rate, yaw_accel = bounds
-    else:
-        speed_low = speed_high = geometry.length
-        tangent_low = tangent_high = yaw_rate = yaw_accel = np.zeros_like(rate_low)
-    speed = float(np.max(speed_high * rate_high))
-    omega = float(np.max(yaw_rate * rate_high))
-    if speed > cap + EPS or omega > angular_speed + EPS:
+    r, s, j = (evaluate(control, np.clip(u, 0, 1)) for control in geometry.derivatives[1:4])
+    n = magnitude(r)
+    if n.min() <= EPS:
         return None
-    a0, a1 = multiply_bounds(tangent_low, tangent_high, rate_low**2, rate_high**2)
-    b0, b1 = multiply_bounds(speed_low, speed_high, accel_low, accel_high)
-    alpha = yaw_accel * rate_high**2 + yaw_rate * np.maximum(-accel_low, accel_high)
-    if ((a0 + b0).min() < -brake - EPS or (a1 + b1).max() > acceleration + EPS
-            or alpha.max() > angular_accel + EPS):
+    rate, change = rate / duration, change / duration**2
+    speed = n * rate
+    dot = np.sum(r * s, axis=1)
+    turn = cross(r, s)
+    omega = turn * rate / n**2
+    linear = dot / n * rate**2 + n * change
+    angular = (cross(r, j) / n**2 - 2 * turn * dot / n**4) * rate**2 + turn / n**2 * change
+    if (speed.max() > cap + EPS or np.abs(omega).max() > angular_speed + EPS
+            or np.abs(omega * speed).max() > lateral + EPS or linear.max() > acceleration + EPS
+            or linear.min() < -brake - EPS or np.abs(angular).max() > angular_accel + EPS):
         return None
-    return speed, omega
+    required, max_speed, max_omega = required_duration(geometry, coefficients, limits)
+    if required > duration + EPS:
+        return None
+    return max_speed / duration, max_omega / duration
 
 
 @lru_cache(maxsize=65_536)
 def schedule(relative, v0, v1, tick, horizon, limits):
     geometry = Geometry(np.asarray(relative))
     slopes = np.array([v0, v1]) / geometry.endpoint_slopes
+    def candidates(duration):
+        cubic = timing_coefficients(*(slopes * duration))
+        padded = np.r_[cubic, 0, 0]
+        # Two asymmetric timing laws reach the same endpoint positions and speeds.
+        bias = np.array([0.0, 0.8, -1.6, 0.8, 0.0])
+        return cubic, padded + bias, padded - bias
+
+    if not slopes.sum():
+        feasible = []
+        for candidate in candidates(0.0):
+            required, speed, omega = required_duration(geometry, candidate, limits)
+            if np.isfinite(required):
+                ticks = max(1, ceil((required - EPS) / tick))
+                if ticks <= horizon:
+                    feasible.append((ticks, tuple(candidate), speed / (ticks * tick), omega / (ticks * tick)))
+        if feasible:
+            ticks, candidate, speed, omega = min(feasible, key=lambda result: result[0])
+            return candidate, ticks, speed, omega
+        return None
+
     start = max(1, int(np.ceil(geometry.length / (limits[0] * tick) - EPS)))
-    end = min(horizon, int(np.floor(6 / (slopes.sum() * tick) + EPS))) if slopes.sum() else horizon
+    end = min(horizon, int(np.floor(6 / (slopes.sum() * tick) + EPS)))
     for ticks in range(start, end + 1):
         duration = ticks * tick
-        coefficients = timing_coefficients(*(slopes * duration))
-        bounds = certify(geometry, coefficients, duration, limits)
-        if bounds is not None:
-            return tuple(coefficients), ticks, *bounds
+        for candidate in candidates(duration):
+            bounds = certify(geometry, candidate, duration, limits)
+            if bounds is not None:
+                return tuple(candidate), ticks, *bounds
     return None
 
 
@@ -224,23 +304,66 @@ class VelocityEdge:
     end: float
     tick: float
     horizon: int
+    restrictions: tuple = ()
 
     @property
     def length(self):
-        return self.geometry.length
+        return self.geometry.chord
 
-    @property
+    @cached_property
     def ticks(self):
-        return max(1, int(np.ceil(self.length / (self.cap * self.tick) - EPS)))
+        distance = self.length
+        v0, v1 = abs(self.start), abs(self.end)
+        a, b = self.robot.acceleration, self.robot.deceleration
+        peak = min(self.cap, sqrt((2 * a * b * distance + b * v0**2 + a * v1**2) / (a + b)))
+        duration = max(distance / self.cap, (v1 - v0) / a, (v0 - v1) / b)
+        if peak >= max(v0, v1):
+            ramp_distance = (peak**2 - v0**2) / (2 * a) + (peak**2 - v1**2) / (2 * b)
+            duration = max(duration, (peak - v0) / a + (peak - v1) / b + max(0, distance - ramp_distance) / peak)
+        if len(self.geometry.control) > 2:
+            delta = self.geometry.heading_change
+            omega_cap, alpha, braking = self.robot.angular_limits
+            omega = min(omega_cap, sqrt(2 * alpha * braking * delta / (alpha + braking)))
+            if omega > EPS:
+                remaining = max(0, delta - omega**2 / (2 * alpha) - omega**2 / (2 * braking))
+                duration = max(duration, omega / alpha + omega / braking + remaining / omega)
+        return max(1, ceil(duration / self.tick - EPS))
 
     def resolve(self):
+        if len(self.geometry.control) == 2:
+            start, end = self.geometry.control
+            return straight_lattice_profile(start, end, self.robot, self.restrictions, abs(self.start), abs(self.end),
+                                            self.tick, self.horizon)
         return velocity_profile(self.geometry, self.robot, self.cap, self.start, self.end, self.tick, self.horizon)
 
 
 def velocity_profile(geometry, robot, cap, start, end, tick, horizon):
-    limits = (cap, robot.acceleration, robot.deceleration, robot.angular_limits[0], min(robot.angular_limits[1:]))
-    relative = tuple(map(tuple, geometry.control - geometry.control[0]))
-    result = schedule(relative, abs(start), abs(end), tick, horizon, limits)
+    limits = (cap, robot.acceleration, robot.deceleration, robot.angular_limits[0], min(robot.angular_limits[1:]), robot.centripetal_limit or np.inf)
+    points = geometry.control - geometry.control[0]
+    direction = points[1] / magnitude(points[1])
+    normal = np.array([-direction[1], direction[0]])
+    canonical = np.column_stack((points @ direction, points @ normal))
+    if canonical[-1, 1] < 0:
+        canonical[:, 1] *= -1
+    relative = tuple(map(tuple, np.round(canonical, 10)))
+    speeds = np.array([abs(start), abs(end)])
+    result = schedule(relative, *speeds, tick, horizon, limits)
+    if result is not None:
+        coefficients, ticks, _, _ = result
+        elapsed = ticks * tick
+        canonical_end = Geometry(np.asarray(relative)).endpoint_slopes
+        correction = timing_coefficients(speeds[0] * elapsed / geometry.endpoint_slopes[0],
+                                         speeds[1] * elapsed / geometry.endpoint_slopes[1])
+        baseline = timing_coefficients(speeds[0] * elapsed / canonical_end[0],
+                                       speeds[1] * elapsed / canonical_end[1])
+        coefficients = np.array(coefficients)
+        coefficients[:3] += correction - baseline
+        bounds = certify(geometry, coefficients, elapsed, limits)
+        if bounds is not None:
+            return VelocityMove(geometry, coefficients, ticks, tick, *bounds)
+
+    # The cache only suggests a candidate; use the original geometry near a bound.
+    result = schedule(tuple(map(tuple, points)), *speeds, tick, horizon, limits)
     if result is None:
         return None
     coefficients, ticks, speed_bound, angular_bound = result

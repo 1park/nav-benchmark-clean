@@ -25,7 +25,7 @@ The example files contain invented dimensions and parameters. [Synthetic crossin
 | map.waypoints_m · map.edges | Optional explicit bidirectional graph. Include every robot start and goal as waypoints when supplying edges. Omit edges to generate connections from the search grid. |
 | search.grid_step_m · search.connection_radius_m | Position sampling and edge connection distance for automatic graphs. Independent of occupancy resolution. |
 | robots[].shape | ellipse takes the full length_m and width_m. polygon takes vertices_m around the robot reference point and must be convex. The supplied outline should contain the physical robot. |
-| robots[] | Set id, start_m, goal_m, yaw_deg, max_velocity_mps, max_acceleration_mps2 and max_deceleration_mps2 per robot. |
+| robots[] | Set id, start_m, goal_m, yaw_deg, max_velocity_mps, max_acceleration_mps2 and max_deceleration_mps2 per robot. Differential robots may also set goal_yaw_deg and max_accel_centripetal (m/s²). |
 | search | Set tick_s, horizon_s and a list of positive clearance_targets_m. The objective is length for combined distance or time for the last arrival. Optional verification_step_s controls the maximum interval used in collision checks. |
 | moving_obstacles | Optional circular obstacles with radius_m and samples [seconds, x, y] or a CSV with a header. The planner linearly interpolates positions. Supply samples covering the planning horizon. |
 
@@ -52,11 +52,13 @@ Enable this planner with these fields in the search object:
 }
 ~~~
 
-Each robot must use the differential motion model. The state includes x, y, yaw and signed longitudinal velocity. Speed fractions are relative to each robot's maximum speed. The planner starts and ends at rest. It can wait or pivot only in a state with zero speed, and reversing requires a stop before changing direction. Retain allow_reverse: false for forward-only paths. Curve primitives have zero curvature at both ends, so they can connect to straight primitives with continuous pose, linear velocity and angular velocity.
+Each robot must use the differential motion model. The state includes x, y, yaw and signed longitudinal velocity. Speed fractions are relative to each robot's maximum speed. The planner starts and ends at rest. If goal_yaw_deg is set, a stopped state at that heading is required. It can wait or pivot only in a state with zero speed, and reversing requires a stop before changing direction. Retain allow_reverse: false for forward-only paths. Curve primitives have zero curvature at both ends, so they can connect to straight primitives with continuous pose, linear velocity and angular velocity.
 
-Transitions use certified speed, acceleration, braking and angular limits. Any speed zone the swept footprint might touch caps that primitive's speed. Dynamic obstacles and other robots are checked along the timed trajectories. The result JSON lists each primitive and its signed entry and exit speeds. The HTML report shows the carried speed across joins.
+Collinear links can be combined into a single motion with acceleration, cruising and braking. On straight links, speed-zone limits apply to the affected section of the swept footprint, and braking starts before entry. Quantized duration preserves the entry and exit speeds. Automatic grids add sparse links through the exact start and goal axes and check a direct connection against the footprint. Explicit waypoint graphs only gain shortcuts along existing collinear chains.
 
-Time is minimized over the constructed position and heading graph, speed bins and action durations. Each transition uses the earliest certified tick duration for its boundary speeds. A coarser graph or coarser speed bins can exclude feasible trajectories. Include positive speed fractions below reduced zone limits when you need to carry speed through those zones. The existing rest_to_rest planner remains the default for old configurations.
+Curves use a selection of timing profiles with linear, angular and optional centripetal acceleration limits. If a curve might touch a speed zone, its full duration obeys that limit. The planner checks other robots and tracked obstacles along timed trajectories. The result JSON includes signed entry and exit speeds and separate conservative clearance values for the static map and boundary, other robots, and tracked obstacles. The HTML report shows the carried speed across joins.
+
+Time is minimized over the constructed position and heading graph, speed bins and action durations. The planner verifies transition timing and curved sweeps on demand. Actions still align to whole ticks for scheduling, and available curve profiles form a finite set. A coarser graph or coarser speed bins can exclude feasible trajectories. Include positive speed fractions below reduced zone limits when you need to carry speed through those zones. The existing rest_to_rest planner remains the default for old configurations.
 
 ## Motion model
 
@@ -73,7 +75,7 @@ Set each robot's motion model separately. The default is holonomic, with fixed y
 }
 ~~~
 
-In differential mode, the robot drives along its body heading and turns in place at waypoints. Reverse actions are disabled by default. Set allow_reverse to true to add straight backward actions. Initial yaw is measured counterclockwise from +x. The robot may arrive at the goal in any heading. The HTML viewer shows the footprint turning and points along the robot's heading.
+In differential mode, the robot drives along its body heading and turns in place at waypoints. Reverse actions are disabled by default. Set allow_reverse to true to add straight backward actions. Initial yaw is measured counterclockwise from +x. The robot may arrive at the goal in any heading when goal_yaw_deg is omitted. The HTML viewer shows the footprint turning and points along the robot's heading.
 
 In the rest_to_rest planner, to drive through an open corner while changing heading, add `"smooth_corners": true`. The planner can replace two straight links and the intervening pivot with one forward quadratic Bézier trajectory. Speed stays positive through the curve, and the footprint heading follows the tangent. Each curve starts and ends at rest. The planner can still use an in-place turn when a rounded corner is obstructed or when the selected objective favors it. The option defaults to false.
 
