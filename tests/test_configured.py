@@ -382,3 +382,17 @@ def test_velocity_lattice_enforces_centripetal_acceleration():
     angular = np.gradient(np.unwrap(move.yaw_at(time)), time, edge_order=2)
     assert (np.abs(angular) * move.at(time)[1]).max() <= restricted.centripetal_limit + 1e-7
     assert move.duration > unrestricted.duration
+
+
+def test_zero_requested_clearance_still_rejects_contact(tmp_path):
+    config = json.loads((EXAMPLES / "synthetic-forward-only.json").read_text())
+    config["search"]["clearance_targets_m"] = [0, 0.05, 0.10]
+    config["search"]["adaptive_clearance"] = {"path_count": 5, "max_trials": 8}
+    # The obstacle touches the initial footprint's west-facing tip.
+    config["map"]["obstacles_m"] = [[0, 2.2, 1.4 - 0.33, 2.6]]
+    path = tmp_path / "scene.json"
+    path.write_text(json.dumps(config))
+    result = run(load(path))
+    assert result["paths"] == []
+    assert result["clearance_trials"][0] == {"target_m": 0.0, "feasible": False, "clearance_m": None}
+    assert result["clearance_sweep_stop_reason"] == "no_feasible_seed"

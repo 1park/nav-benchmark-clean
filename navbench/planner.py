@@ -12,9 +12,10 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
+from .clearance_sweep import sweep
 from .curves import Curve, curve_geometry, curve_profile
 from .motion import Turn, expand_zones, minkowski, profile, turn_profile, zone_intervals
-from .scenario import EPS
+from .scenario import EPS, MIN_COLLISION_GAP
 from .velocity_lattice import Geometry, VelocityEdge, VelocityMove, smooth_geometry
 
 @dataclass(frozen=True)
@@ -158,7 +159,7 @@ class Roadmap:
         for index in range(0, len(nodes), 2048):
             batch = slice(index, index + 2048)
             self.node_gaps[batch] = gaps_for(sh.polygons(nodes[batch, None] + robot.vertices_at(yaws[batch])))
-        floor = self.clearance_floor = min(scenario.clearances)
+        floor = self.clearance_floor = max(min(scenario.clearances), MIN_COLLISION_GAP)
         edges = edges[np.min(self.node_gaps[edges], axis=1) >= floor - EPS]
         straight_edges = np.vstack((edges, shortcuts[np.min(self.node_gaps[shortcuts], axis=1) >= floor - EPS]))
         self.moves, self.ends, self.gaps = [], [], []
@@ -648,6 +649,7 @@ class Planner:
         return None
 
     def solve(self, target):
+        target = max(target, MIN_COLLISION_GAP)
         maps, scenario = self.maps, self.scenario
         nodes = tuple(road.at_node(road.start) for road in maps)
         if self.initial_gap() < target - EPS:
@@ -760,16 +762,15 @@ def run(scenario):
     started = perf_counter()
     planner = Planner(scenario)
     built = perf_counter()
-    paths = []
-    for target in scenario.clearances:
+    def solve_target(target):
         actions = planner.solve(target)
-        if actions is not None:
-            paths.append(planner.record(actions, target))
-    key = "length_m" if scenario.objective == "length" else "duration_s"
-    frontier = []
-    for candidate in sorted(paths, key=lambda p: (p[key], -p["clearance_m"])):
-        if not frontier or candidate["clearance_m"] > frontier[-1]["clearance_m"] + EPS:
-            frontier.append(candidate)
+        if actions is None:
+            return None
+        plan = planner.record(actions, max(target, MIN_COLLISION_GAP))
+        plan["target_m"] = target
+        return plan
+
+    result = sweep(scenario.clearances, solve_target, scenario.objective, scenario.adaptive_clearance)
     return {
         "name": scenario.name,
         "bounds_m": scenario.bounds,
@@ -790,5 +791,7 @@ def run(scenario):
         "clearance_targets_m": scenario.clearances,
         "metrics": {"build_s": built - started, "total_s": perf_counter() - started,
                     "expanded_states": planner.expanded, "roadmap_nodes": len(planner.maps[0].nodes)},
-        "paths": frontier,
+        "clearance_trials": result.trials,
+        "clearance_sweep_stop_reason": result.stop_reason,
+        "paths": result.paths,
     }

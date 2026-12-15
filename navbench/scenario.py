@@ -8,6 +8,7 @@ import numpy as np
 import shapely as sh
 
 EPS = 1e-9
+MIN_COLLISION_GAP = 10 * EPS
 
 
 def positive(value, name):
@@ -78,6 +79,13 @@ class Track:
 
 
 @dataclass(frozen=True)
+class AdaptiveClearance:
+    path_count: int = 5
+    min_step_m: float = 0.005
+    max_trials: int = 20
+
+
+@dataclass(frozen=True)
 class Scenario:
     name: str
     bounds: tuple
@@ -96,6 +104,7 @@ class Scenario:
     objective: str
     planner: str = "rest_to_rest"
     speed_fractions: tuple = (0.0, 0.35, 0.65, 1.0)
+    adaptive_clearance: AdaptiveClearance | None = None
 
 
 def robot_from_json(spec):
@@ -217,9 +226,21 @@ def load(path):
     fractions = tuple(sorted({float(value) for value in options.get("speed_fractions", [0, 0.35, 0.65, 1])}))
     if len(fractions) < 2 or fractions[0] != 0 or not all(0 <= value <= 1 for value in fractions):
         raise ValueError("speed_fractions must include 0 and at least one positive fraction up to 1")
-    clearances = tuple(sorted({positive(value, "clearance") for value in options["clearance_targets_m"]}))
-    if not clearances:
-        raise ValueError("Specify at least one positive clearance target")
+    clearances = tuple(sorted({float(value) for value in options["clearance_targets_m"]}))
+    if not clearances or not all(np.isfinite(value) and value >= 0 for value in clearances):
+        raise ValueError("Specify at least one finite, nonnegative clearance target")
+    adaptive = None
+    if "adaptive_clearance" in options:
+        settings = options["adaptive_clearance"]
+        if not isinstance(settings, dict):
+            raise ValueError("adaptive_clearance must be an object")
+        count, budget = settings.get("path_count", 5), settings.get("max_trials", 20)
+        if type(count) is not int or count < 1 or type(budget) is not int or budget < len(clearances):
+            raise ValueError("adaptive_clearance needs a positive path_count and max_trials covering all seeds")
+        step = positive(settings.get("min_step_m", 0.005), "adaptive clearance min_step_m")
+        if step <= EPS:
+            raise ValueError("adaptive clearance min_step_m must exceed the numerical tolerance")
+        adaptive = AdaptiveClearance(count, step, budget)
     tracks = []
     for track in doc.get("moving_obstacles", []):
         if "csv" in track:
@@ -239,4 +260,4 @@ def load(path):
                 or np.any(edges < 0) or np.any(edges >= len(waypoints)) or np.any(edges[:, 0] == edges[:, 1])):
             raise ValueError("edges must contain pairs of distinct waypoint indices")
     return Scenario(str(doc.get("name", path.stem)), bounds, tuple(obstacles), zones, robots, tuple(tracks),
-                    waypoints, edges, step, radius, tick, verification_step, max_ticks, clearances, objective, planner, fractions)
+                    waypoints, edges, step, radius, tick, verification_step, max_ticks, clearances, objective, planner, fractions, adaptive)

@@ -26,12 +26,27 @@ The example files contain invented dimensions and parameters. [Synthetic crossin
 | search.grid_step_m · search.connection_radius_m | Position sampling and edge connection distance for automatic graphs. Independent of occupancy resolution. |
 | robots[].shape | ellipse takes the full length_m and width_m. polygon takes vertices_m around the robot reference point and must be convex. The supplied outline should contain the physical robot. |
 | robots[] | Set id, start_m, goal_m, yaw_deg, max_velocity_mps, max_acceleration_mps2 and max_deceleration_mps2 per robot. Differential robots may also set goal_yaw_deg and max_accel_centripetal (m/s²). |
-| search | Set tick_s, horizon_s and a list of positive clearance_targets_m. The objective is length for combined distance or time for the last arrival. Optional verification_step_s controls the maximum interval used in collision checks. |
+| search | Set tick_s, horizon_s and a list of nonnegative clearance_targets_m. The objective is length for combined distance or time for the last arrival. Optional verification_step_s controls the maximum interval used in collision checks. |
 | moving_obstacles | Optional circular obstacles with radius_m and samples [seconds, x, y] or a CSV with a header. The planner linearly interpolates positions. Supply samples covering the planning horizon. |
 
 Coordinates and quantities use SI units. The grid resolution controls how occupancy cells are interpreted. The world extent clips valid travel, and the search grid controls where the planner can place waypoints. Robot dimensions determine the footprint swept along each candidate edge.
 
 For project-specific values, put configurations and map inputs under local/ and keep generated reports under runs/. Both directories are ignored by Git. Paths to occupancy files and track CSVs are relative to the configuration file.
+
+## Adaptive clearance sampling
+
+Add adaptive_clearance to the search object to refine the initial clearance targets:
+
+~~~json
+{
+  "clearance_targets_m": [0, 0.05, 0.10, 0.15, 0.20],
+  "adaptive_clearance": {"path_count": 5, "min_step_m": 0.005, "max_trials": 20}
+}
+~~~
+
+The planner first tries every seed. If 0, 5 and 10 cm are feasible, it can refine at 2.5 and 7.5 cm. If only 0 and 5 cm are feasible, it starts refining at 1, 2 and 3 cm. A zero target still requires separation between obstacles and the footprint.
+
+The search stops when it has the requested number of non-dominated paths, reaches the query budget, or exhausts the intervals at the requested resolution. A scene can yield fewer distinct paths. The result JSON reports each attempted threshold in clearance_trials and the reason the sweep finished in clearance_sweep_stop_reason.
 
 ## Continuous-speed state lattice
 
