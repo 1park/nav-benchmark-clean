@@ -499,6 +499,8 @@ def sampled_clearance(distances, times, change_rate):
 class Planner:
     def __init__(self, scenario):
         self.scenario = scenario
+        if scenario.planner != "velocity_lattice" and any(robot.max_jerk is not None for robot in scenario.robots):
+            raise ValueError("max_jerk_mps3 requires search.planner: velocity_lattice")
         nodes, edges = build_graph(scenario)
         self.maps = [Roadmap(scenario, robot, nodes, edges) for robot in scenario.robots]
         self.pairs = tuple(combinations(range(len(self.maps)), 2))
@@ -529,7 +531,7 @@ class Planner:
         times = np.unique(np.r_[self.collision_times, first.breaks(a, tick), second.breaks(b, tick)])
         left_pos, right_pos = first.at(a, times, tick)[0], second.at(b, times, tick)[0]
         left_yaw, right_yaw = first.yaw_at(a, times, tick), second.yaw_at(b, times, tick)
-        if first.changes_heading(a) or second.changes_heading(b):
+        if first.changes_heading(a) or second.changes_heading(b) or first.velocity_move(a) or second.velocity_move(b):
             left_shape = sh.polygons(left_pos[:, None] + first.robot.vertices_at(left_yaw))
             right_shape = sh.polygons(right_pos[:, None] + second.robot.vertices_at(right_yaw))
             change_rate = (first.position_speed_bound(a) + second.position_speed_bound(b)
@@ -555,7 +557,7 @@ class Planner:
             obstacle = track.at(start + times)
             position = road.at(step, times, tick)[0]
             yaw = road.yaw_at(step, times, tick)
-            if road.changes_heading(step):
+            if road.changes_heading(step) or road.velocity_move(step):
                 footprint = sh.polygons(position[:, None] + road.robot.vertices_at(yaw))
                 track_speed = np.linalg.norm(np.diff(obstacle, axis=0), axis=1) / np.diff(times)
                 rate = (track_speed + road.position_speed_bound(step)
@@ -779,6 +781,8 @@ def run(scenario):
         "robots": [{"id": r.name, "vertices_m": r.vertices.tolist(), "start_m": r.start, "goal_m": r.goal,
                     "yaw_rad": r.yaw, "motion_model": r.drive, "allow_reverse": r.allow_reverse,
                     "goal_yaw_rad": r.goal_yaw, "max_accel_centripetal": r.centripetal_limit,
+                    "max_jerk_mps3": r.max_jerk, "mass_kg": r.mass_kg,
+                    "max_centripetal_force_n": r.max_centripetal_force_n,
                     "smooth_corners": r.smooth_corners,
                     "max_velocity_mps": r.speed, "max_acceleration_mps2": r.acceleration,
                     "max_deceleration_mps2": r.deceleration} for r in scenario.robots],

@@ -396,3 +396,52 @@ def test_zero_requested_clearance_still_rejects_contact(tmp_path):
     assert result["paths"] == []
     assert result["clearance_trials"][0] == {"target_m": 0.0, "feasible": False, "clearance_m": None}
     assert result["clearance_sweep_stop_reason"] == "no_feasible_seed"
+
+
+def test_configured_jerk_and_centripetal_force_bound_continuous_motion(tmp_path):
+    from navbench.velocity_lattice import VelocityMove
+
+    config = json.loads((EXAMPLES / "synthetic-velocity-lattice.json").read_text())
+    config["robots"][0].update(max_jerk_mps3=0.8, mass_kg=10, max_centripetal_force_n=1.8,
+                               max_accel_centripetal=0.24)
+    config["search"]["clearance_targets_m"] = [0.06]
+    path = tmp_path / "limits.json"
+    path.write_text(json.dumps(config))
+    scene = load(path)
+    robot = scene.robots[0]
+    assert robot.centripetal_limit == pytest.approx(0.18)
+    planner = Planner(scene)
+    actions = planner.solve(0.06)
+    report = planner.record(actions, 0.06)
+    sequence = report["primitives"][0]
+    assert [primitive["kind"] for primitive in sequence] == ["straight", "curve", "straight"]
+    assert all(primitive["end_velocity_mps"] > 0 for primitive in sequence[:-1])
+    for steps in actions:
+        step = steps[0]
+        if step.move < 0 or step.elapsed:
+            continue
+        motion = planner.maps[0].moves[step.move]
+        assert isinstance(motion, VelocityMove)
+        time = np.linspace(0, motion.duration, 2001)
+        _, speed = motion.at(time)
+        acceleration = np.gradient(speed, time, edge_order=2)
+        jerk = np.gradient(acceleration, time, edge_order=2)
+        angular_speed = np.gradient(np.unwrap(motion.yaw_at(time)), time, edge_order=2)
+        assert np.allclose(acceleration[[0, -1]], 0, atol=1e-5)
+        assert np.max(np.abs(jerk)) <= robot.max_jerk + 1e-5
+        assert np.max(np.abs(speed * angular_speed)) * robot.mass_kg <= robot.max_centripetal_force_n + 1e-5
+
+
+def test_jerk_limited_straight_obeys_local_speed_zone():
+    from navbench.velocity_lattice import Geometry, VelocityEdge
+
+    base = load(EXAMPLES / "synthetic-velocity-lattice.json")
+    robot = replace(base.robots[0], max_jerk=0.8)
+    curve = Geometry(np.array([[0., 0.], [5.3, 0.]]))
+    motion = VelocityEdge(curve, robot, robot.speed, 0, 0, base.tick, 2 * base.max_ticks,
+                          ((2.0, 3.2, 0.3),)).resolve()
+    assert motion is not None
+    points, speeds = motion.at(np.linspace(0, motion.duration, 4001))
+    in_zone = (2.0 <= points[:, 0]) & (points[:, 0] <= 3.2)
+    assert np.any(in_zone)
+    assert speeds[in_zone].max() <= 0.3 + 1e-9

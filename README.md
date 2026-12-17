@@ -75,6 +75,22 @@ Curves use a selection of timing profiles with linear, angular and optional cent
 
 Time is minimized over the constructed position and heading graph, speed bins and action durations. The planner verifies transition timing and curved sweeps on demand. Actions still align to whole ticks for scheduling, and available curve profiles form a finite set. A coarser graph or coarser speed bins can exclude feasible trajectories. Include positive speed fractions below reduced zone limits when you need to carry speed through those zones. The existing rest_to_rest planner remains the default for old configurations.
 
+### Jerk and centripetal force
+
+Add these optional fields to a differential robot. The jerk limit requires the velocity lattice planner.
+
+~~~json
+{
+  "max_jerk_mps3": 0.8,
+  "mass_kg": 10.0,
+  "max_centripetal_force_n": 1.8
+}
+~~~
+
+max_jerk_mps3 bounds the time derivative of longitudinal acceleration. Straight and curved primitives can carry speed through their joins, with zero longitudinal acceleration at each join. This setting covers longitudinal motion. Pivots continue to use the angular speed and acceleration limits.
+
+mass_kg is the total robot and payload mass. The planner derives the centripetal acceleration cap as max_centripetal_force_n divided by mass_kg. If max_accel_centripetal is also set, the lower acceleration cap applies. The speed, acceleration, force and jerk checks cover the full trajectory between timing samples. Because timing choices are discrete and join acceleration is fixed, a tight jerk limit may give a slower plan or exhaust the planning horizon.
+
 ## Motion model
 
 Set each robot's motion model separately. The default is holonomic, with fixed yaw and straight translation in any direction. For straight driving and in-place turns, use these robot fields alongside the existing footprint and linear limits:

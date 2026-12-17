@@ -51,6 +51,9 @@ class Robot:
     smooth_corners: bool = False
     centripetal_limit: float | None = None
     goal_yaw: float | None = None
+    max_jerk: float | None = None
+    mass_kg: float | None = None
+    max_centripetal_force_n: float | None = None
 
     def vertices_at(self, yaw):
         angle = np.asarray(yaw) - self.yaw
@@ -147,15 +150,26 @@ def robot_from_json(spec):
     if goal_yaw is not None and (drive != "differential" or not np.isfinite(goal_yaw)):
         raise ValueError("goal_yaw_deg requires differential motion and a finite angle")
     lateral = spec.get("max_accel_centripetal")
-    if lateral is not None and drive != "differential":
-        raise ValueError("max_accel_centripetal requires differential motion")
+    force = spec.get("max_centripetal_force_n")
+    mass = spec.get("mass_kg")
+    jerk = spec.get("max_jerk_mps3")
+    if drive != "differential" and any(value is not None for value in (lateral, force, jerk)):
+        raise ValueError("Centripetal limits and max_jerk_mps3 require differential motion")
     lateral = positive(lateral, "max_accel_centripetal") if lateral is not None else None
+    mass = positive(mass, "mass_kg") if mass is not None else None
+    jerk = positive(jerk, "max_jerk_mps3") if jerk is not None else None
+    if force is not None:
+        force = positive(force, "max_centripetal_force_n")
+        if mass is None:
+            raise ValueError("max_centripetal_force_n requires total mass_kg")
+        force_acceleration = positive(force / mass, "force-derived centripetal acceleration")
+        lateral = force_acceleration if lateral is None else min(lateral, force_acceleration)
     c, s = np.cos(yaw), np.sin(yaw)
     return Robot(str(spec["id"]), vertices @ np.array([[c, s], [-s, c]]), float(yaw),
                  point(spec["start_m"], "start_m"), point(spec["goal_m"], "goal_m"),
                  positive(spec["max_velocity_mps"], "max_velocity_mps"),
                  positive(spec["max_acceleration_mps2"], "max_acceleration_mps2"),
-                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"), drive, reverse, angular, smooth_corners, lateral, goal_yaw)
+                 positive(spec["max_deceleration_mps2"], "max_deceleration_mps2"), drive, reverse, angular, smooth_corners, lateral, goal_yaw, jerk, mass, force)
 
 
 def cell_boxes(mask, scale, offset):
